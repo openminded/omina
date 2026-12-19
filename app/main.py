@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
@@ -22,7 +23,7 @@ from app.auth import (
 )
 from app.config import get_settings
 from app.poller.snmp_client import SNMPError, snmp_get
-from app.poller.worker import poll_single_olt, poller_worker
+from app.poller.worker import clean_snmp_str, format_uptime, poll_single_olt, poller_worker
 from app.storage.crypto_storage import get_storage
 from config.hioso_oids import SYSTEM_OIDS
 
@@ -40,12 +41,15 @@ async def lifespan(app: FastAPI):
     await poller_worker.stop()
 
 
-app = FastAPI(title="HiOSO EPON Multi-OLT Monitor", lifespan=lifespan)
+app = FastAPI(title="Omina - OLT Monitoring Administration", lifespan=lifespan)
 templates = Jinja2Templates(directory=os.path.join(os.path.dirname(__file__), "templates"))
 
 
 class OLTPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
+    vendor: str = Field(default="HiOSO", max_length=50)
+    model: str = Field(default="", max_length=60)
+    pon_count: int = Field(default=0, ge=0, le=32)  # 0 = auto-detect
     host: str = Field(..., min_length=1, max_length=255)
     port: int = Field(default=161, ge=1, le=65535)
     snmp_version: str = Field(default="2c")
@@ -58,6 +62,18 @@ class OLTPayload(BaseModel):
     v3_priv_password: str = Field(default="")
     poll_interval: int = Field(default=60, ge=10, le=86400)
     active: bool = Field(default=True)
+
+
+def _brand_context() -> Dict[str, Any]:
+    settings = get_settings()
+    # Migrate legacy default APP_NAME from old .env files cleanly to Omina
+    app_name = "Omina" if settings.APP_NAME.strip() in ("", "HiOSO OLT Monitor") else settings.APP_NAME
+    return {
+        "app_name": app_name,
+        "app_subtitle": settings.APP_SUBTITLE or "OLT Monitoring Administration",
+        "rx_warn": settings.RX_POWER_WARNING,
+        "rx_crit": settings.RX_POWER_CRITICAL,
+    }
 
 
 def _olts_file() -> str:
@@ -78,6 +94,9 @@ def _save_olts(olts: List[Dict[str, Any]]) -> None:
 
 def _mask_olt(olt: Dict[str, Any]) -> Dict[str, Any]:
     masked = dict(olt)
+    masked.setdefault("vendor", "HiOSO")
+    masked.setdefault("model", "")
+    masked.setdefault("pon_count", 0)
     if masked.get("community"):
         masked["community"] = "••••••"
     if masked.get("v3_auth_password"):
@@ -87,6 +106,110 @@ def _mask_olt(olt: Dict[str, Any]) -> Dict[str, Any]:
     return masked
 
 
+def _detect_model_and_pons(olt: Dict[str, Any], snap: Dict[str, Any]) -> Dict[str, Any]:
+    sys_info = snap.get("system", {}) or {}
+    sys_descr = clean_snmp_str(sys_info.get("sys_descr", ""))
+    pon_ports = snap.get("pon_ports", []) or []
+    onus = snap.get("onus", []) or []
+
+    # Detect model name
+    model = (olt.get("model") or "").strip()
+    if not model and sys_descr:
+        m = re.search(r"(HA\d{4}[A-Z0-9]*|730[248]|FD\d{4}[A-Z0-9]*|V\d{4}[A-Z0-9]*|C\d{3,4})", sys_descr, re.I)
+        if m:
+            tok = m.group(1).upper()
+            model = f"HA{tok}" if tok.isdigit() else tok
+        else:
+            model = sys_descr.split()[0][:24]
+
+    # Detect PON port count
+    pon_count = int(olt.get("pon_count") or 0)
+    if pon_count <= 0:
+        if pon_ports:
+            pon_count = len(pon_ports)
+        elif "7302" in model or "2PON" in model.upper():
+            pon_count = 2
+        elif "7308" in model or "8PON" in model.upper():
+            pon_count = 8
+        elif "7316" in model or "16PON" in model.upper():
+            pon_count = 16
+        else:
+            # Infer max PON index from ONUs
+            max_pon = 0
+            for o in onus:
+                m = re.search(r"(\d+)$", str(o.get("pon_port", "")))
+                if m:
+                    max_pon = max(max_pon, int(m.group(1)))
+            if max_pon <= 2 and max_pon > 0:
+                pon_count = 2
+            elif max_pon <= 4:
+                pon_count = 4
+            elif max_pon <= 8:
+                pon_count = 8
+            else:
+                pon_count = 16
+
+    return {"model": model or "EPON OLT", "pon_count": pon_count}
+
+
+def _build_pon_summary(
+    pon_count: int,
+    pon_ports: List[Dict[str, Any]],
+    onus: List[Dict[str, Any]],
+    rx_warn: float,
+    rx_crit: float,
+) -> List[Dict[str, Any]]:
+    port_status_map: Dict[int, str] = {}
+    port_name_map: Dict[int, str] = {}
+    for idx_i, p in enumerate(pon_ports, start=1):
+        m = re.search(r"(\d+)$", str(p.get("name", "")))
+        pnum = int(m.group(1)) if m else idx_i
+        port_status_map[pnum] = p.get("status", "Up")
+        port_name_map[pnum] = p.get("name", f"PON-{pnum}")
+
+    summary = []
+    for i in range(1, max(pon_count, 1) + 1):
+        label = f"PON-{i}"
+        p_onus = [o for o in onus if o.get("pon_port") == label]
+        online = sum(1 for o in p_onus if o.get("status") == "Online")
+        offline = len(p_onus) - online
+        rx_vals = [o["rx_power"] for o in p_onus if o.get("rx_power") is not None]
+        poor = sum(1 for v in rx_vals if v < rx_warn)
+        crit = sum(1 for v in rx_vals if v < rx_crit)
+        avg_rx = round(sum(rx_vals) / len(rx_vals), 2) if rx_vals else None
+        inferred_status = port_status_map.get(i, "Up" if online > 0 else ("Down" if pon_ports else "Idle"))
+        summary.append({
+            "pon_num": i,
+            "pon_port": label,
+            "hw_name": port_name_map.get(i, label),
+            "status": inferred_status,
+            "total": len(p_onus),
+            "online": online,
+            "offline": offline,
+            "poor_rx": poor,
+            "crit_rx": crit,
+            "avg_rx": avg_rx,
+        })
+    return summary
+
+
+def _compute_rx_distribution(onus: List[Dict[str, Any]], rx_warn: float, rx_crit: float) -> Dict[str, int]:
+    dist = {"excellent": 0, "normal": 0, "warning": 0, "critical": 0, "na": 0}
+    for o in onus:
+        rx = o.get("rx_power")
+        if rx is None:
+            dist["na"] += 1
+        elif rx < rx_crit:
+            dist["critical"] += 1
+        elif rx < rx_warn:
+            dist["warning"] += 1
+        elif rx >= -20.0:
+            dist["excellent"] += 1
+        else:
+            dist["normal"] += 1
+    return dist
+
+
 # ---------------------------------------------------------------------------
 # Auth & Page Routes
 # ---------------------------------------------------------------------------
@@ -94,7 +217,7 @@ def _mask_olt(olt: Dict[str, Any]) -> Dict[str, Any]:
 async def login_page(request: Request):
     if get_current_user(request):
         return RedirectResponse(url="/", status_code=302)
-    return templates.TemplateResponse("login.html", {"request": request, "error": None})
+    return templates.TemplateResponse("login.html", {"request": request, "error": None, **_brand_context()})
 
 
 @app.post("/login")
@@ -102,7 +225,7 @@ async def login_submit(request: Request, username: str = Form(...), password: st
     if not verify_credentials(username, password):
         return templates.TemplateResponse(
             "login.html",
-            {"request": request, "error": "Username atau password salah."},
+            {"request": request, "error": "Username atau password salah.", **_brand_context()},
             status_code=401,
         )
     token = create_session_token(username)
@@ -129,16 +252,9 @@ async def dashboard_page(request: Request):
     user = get_current_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
-    settings = get_settings()
     return templates.TemplateResponse(
         "dashboard.html",
-        {
-            "request": request,
-            "user": user,
-            "app_name": settings.APP_NAME,
-            "rx_warn": settings.RX_POWER_WARNING,
-            "rx_crit": settings.RX_POWER_CRITICAL,
-        },
+        {"request": request, "user": user, **_brand_context()},
     )
 
 
@@ -147,17 +263,9 @@ async def olt_detail_page(request: Request, olt_id: str):
     user = get_current_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=302)
-    settings = get_settings()
     return templates.TemplateResponse(
         "olt_detail.html",
-        {
-            "request": request,
-            "user": user,
-            "olt_id": olt_id,
-            "app_name": settings.APP_NAME,
-            "rx_warn": settings.RX_POWER_WARNING,
-            "rx_crit": settings.RX_POWER_CRITICAL,
-        },
+        {"request": request, "user": user, "olt_id": olt_id, **_brand_context()},
     )
 
 
@@ -178,6 +286,8 @@ async def api_summary(user: str = Depends(require_user)):
     onus_offline = 0
     poor_rx_onus: List[Dict[str, Any]] = []
     all_onus: List[Dict[str, Any]] = []
+    status_breakdown: Dict[str, int] = {"Online": 0, "Offline": 0, "LOS": 0, "Dying Gasp": 0, "Unknown": 0}
+    per_olt_stats: List[Dict[str, Any]] = []
 
     for olt in olts:
         snap = storage.read_json(_snap_file(olt["id"]), default={}) or {}
@@ -187,12 +297,20 @@ async def api_summary(user: str = Depends(require_user)):
         elif st == "down":
             olts_down += 1
 
-        for onu in snap.get("onus", []):
+        olt_onus = snap.get("onus", []) or []
+        olt_online = 0
+        olt_poor = 0
+
+        for onu in olt_onus:
             total_onus += 1
-            if onu.get("status") == "Online":
+            onu_st = onu.get("status") or "Unknown"
+            if onu_st == "Online":
                 onus_online += 1
+                olt_online += 1
             else:
                 onus_offline += 1
+
+            status_breakdown[onu_st] = status_breakdown.get(onu_st, 0) + 1
 
             enriched = {
                 **onu,
@@ -204,9 +322,20 @@ async def api_summary(user: str = Depends(require_user)):
 
             rx = onu.get("rx_power")
             if rx is not None and rx < settings.RX_POWER_WARNING:
+                olt_poor += 1
                 poor_rx_onus.append(enriched)
 
+        per_olt_stats.append({
+            "olt_id": olt["id"],
+            "name": olt["name"],
+            "status": st,
+            "online": olt_online,
+            "offline": len(olt_onus) - olt_online,
+            "poor_rx": olt_poor,
+        })
+
     poor_rx_onus.sort(key=lambda x: x.get("rx_power") or 0)
+    rx_distribution = _compute_rx_distribution(all_onus, settings.RX_POWER_WARNING, settings.RX_POWER_CRITICAL)
 
     return {
         "total_olts": total_olts,
@@ -217,28 +346,50 @@ async def api_summary(user: str = Depends(require_user)):
         "onus_offline": onus_offline,
         "poor_rx_count": len(poor_rx_onus),
         "poor_rx_onus": poor_rx_onus[:50],
+        "status_breakdown": status_breakdown,
+        "rx_distribution": rx_distribution,
+        "per_olt_stats": per_olt_stats,
         "onus": all_onus,
     }
 
 
 @app.get("/api/olts")
 async def api_list_olts(user: str = Depends(require_user)):
+    settings = get_settings()
     storage = get_storage()
     olts = _load_olts()
     result = []
     for olt in olts:
         snap = storage.read_json(_snap_file(olt["id"]), default={}) or {}
-        onus = snap.get("onus", [])
+        onus = snap.get("onus", []) or []
+        sys_info = snap.get("system", {}) or {}
+        pon_ports = snap.get("pon_ports", []) or []
+        uplink_ports = snap.get("uplink_ports", []) or []
         online_cnt = sum(1 for o in onus if o.get("status") == "Online")
+        poor_cnt = sum(
+            1 for o in onus
+            if o.get("rx_power") is not None and o["rx_power"] < settings.RX_POWER_WARNING
+        )
+        detected = _detect_model_and_pons(olt, snap)
+        pon_summary = _build_pon_summary(
+            detected["pon_count"], pon_ports, onus, settings.RX_POWER_WARNING, settings.RX_POWER_CRITICAL
+        )
+
         item = _mask_olt(olt)
+        item["detected_model"] = detected["model"]
+        item["detected_pon_count"] = detected["pon_count"]
         item["status"] = snap.get("status", "pending")
         item["error"] = snap.get("error")
         item["last_polled"] = snap.get("last_polled")
-        item["sys_name"] = snap.get("system", {}).get("sys_name", "")
-        item["uptime"] = snap.get("system", {}).get("uptime", "")
+        item["sys_name"] = clean_snmp_str(sys_info.get("sys_name", ""))
+        item["sys_descr"] = clean_snmp_str(sys_info.get("sys_descr", ""))
+        item["uptime"] = format_uptime(sys_info.get("uptime_raw") or sys_info.get("uptime"))
         item["onu_total"] = len(onus)
         item["onu_online"] = online_cnt
         item["onu_offline"] = len(onus) - online_cnt
+        item["poor_rx_count"] = poor_cnt
+        item["pon_summary"] = pon_summary
+        item["uplink_ports"] = uplink_ports
         result.append(item)
     return {"olts": result}
 
@@ -260,7 +411,6 @@ async def api_update_olt(olt_id: str, payload: OLTPayload, user: str = Depends(r
         if existing["id"] == olt_id:
             updated = payload.model_dump()
             updated["id"] = olt_id
-            # Preserve existing secrets if masked or left blank
             for secret_field in ("community", "v3_auth_password", "v3_priv_password"):
                 if not updated.get(secret_field) or updated[secret_field] == "••••••":
                     updated[secret_field] = existing.get(secret_field, "")
@@ -287,8 +437,8 @@ async def api_test_olt(payload: OLTPayload, user: str = Depends(require_user)):
         res = await snmp_get(payload.model_dump(), [SYSTEM_OIDS["sysName"], SYSTEM_OIDS["sysUpTime"]])
         return {
             "ok": True,
-            "sys_name": res.get(SYSTEM_OIDS["sysName"], ""),
-            "uptime": res.get(SYSTEM_OIDS["sysUpTime"], ""),
+            "sys_name": clean_snmp_str(res.get(SYSTEM_OIDS["sysName"], "")),
+            "uptime": format_uptime(res.get(SYSTEM_OIDS["sysUpTime"], "")),
         }
     except SNMPError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
@@ -306,14 +456,35 @@ async def api_poll_olt_now(olt_id: str, user: str = Depends(require_user)):
 
 @app.get("/api/olts/{olt_id}/detail")
 async def api_olt_detail(olt_id: str, user: str = Depends(require_user)):
+    settings = get_settings()
     olts = _load_olts()
     target = next((o for o in olts if o["id"] == olt_id), None)
     if not target:
         raise HTTPException(status_code=404, detail="OLT not found")
     snap = get_storage().read_json(_snap_file(olt_id), default={}) or {}
+    sys_info = dict(snap.get("system", {}) or {})
+    sys_info["sys_name"] = clean_snmp_str(sys_info.get("sys_name", ""))
+    sys_info["sys_descr"] = clean_snmp_str(sys_info.get("sys_descr", ""))
+    sys_info["uptime"] = format_uptime(sys_info.get("uptime_raw") or sys_info.get("uptime"))
+    snap["system"] = sys_info
+
+    onus = snap.get("onus", []) or []
+    pon_ports = snap.get("pon_ports", []) or []
+    detected = _detect_model_and_pons(target, snap)
+    pon_summary = _build_pon_summary(
+        detected["pon_count"], pon_ports, onus, settings.RX_POWER_WARNING, settings.RX_POWER_CRITICAL
+    )
+    rx_distribution = _compute_rx_distribution(onus, settings.RX_POWER_WARNING, settings.RX_POWER_CRITICAL)
+
+    masked_olt = _mask_olt(target)
+    masked_olt["detected_model"] = detected["model"]
+    masked_olt["detected_pon_count"] = detected["pon_count"]
+
     return {
-        "olt": _mask_olt(target),
+        "olt": masked_olt,
         "snapshot": snap,
+        "pon_summary": pon_summary,
+        "rx_distribution": rx_distribution,
     }
 
 
@@ -351,7 +522,7 @@ async def api_export(
                 "last_down_cause": onu.get("last_down_cause", ""),
             })
 
-    filename_prefix = f"hioso_onus_{olt_id}" if olt_id else "hioso_onus_global"
+    filename_prefix = f"omina_onus_{olt_id}" if olt_id else "omina_onus_global"
     if fmt == "json":
         content = json.dumps(rows, indent=2, ensure_ascii=False)
         return StreamingResponse(

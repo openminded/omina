@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -18,9 +19,9 @@ from config.hioso_oids import (
     USE_BULKWALK,
 )
 
-logger = logging.getLogger("hioso.poller")
+logger = logging.getLogger("omina.poller")
 
-# Prevent overlapping polls to the same OLT (crucial for embedded HiOSO CPUs)
+# Prevent overlapping polls to the same OLT (crucial for embedded OLT CPUs)
 _olt_poll_locks: Dict[str, asyncio.Lock] = {}
 
 
@@ -28,6 +29,62 @@ def _get_olt_lock(olt_id: str) -> asyncio.Lock:
     if olt_id not in _olt_poll_locks:
         _olt_poll_locks[olt_id] = asyncio.Lock()
     return _olt_poll_locks[olt_id]
+
+
+def clean_snmp_str(val: Optional[str]) -> str:
+    if not val:
+        return ""
+    s = str(val).strip()
+    s = s.replace('\\"', '"').strip('"').strip()
+    return s
+
+
+def format_uptime(raw: Optional[str]) -> str:
+    """
+    Convert SNMP sysUpTime strings to crisp human-readable uptime (e.g. '10d 19h 01m').
+    Supports:
+      - '10:19:01:20.00' (net-snmp -Oq format: days:hours:mins:secs.cc)
+      - 'Timeticks: (93248000) 10 days, 19:01:20.00'
+      - '93248000' (raw timeticks in centiseconds)
+    """
+    if not raw:
+        return "-"
+    s = str(raw).strip()
+
+    # Format: "10:19:01:20.00" (d:h:m:s)
+    m = re.match(r"^(\d+):(\d+):(\d+):(\d+)(?:\.\d+)?$", s)
+    if m:
+        d, h, mi, sec = (int(x) for x in m.groups())
+        if d > 0:
+            return f"{d}d {h}h {mi:02d}m"
+        if h > 0:
+            return f"{h}h {mi:02d}m"
+        return f"{mi}m {sec:02d}s"
+
+    # Format: "Timeticks: (93248000) 10 days, 19:01:20.00" or "10 days, 19:01:20.00"
+    m = re.search(r"(?:(\d+)\s+days?,\s*)?(\d+):(\d+):(\d+)", s)
+    if m:
+        d = int(m.group(1) or 0)
+        h, mi, sec = int(m.group(2)), int(m.group(3)), int(m.group(4))
+        if d > 0:
+            return f"{d}d {h}h {mi:02d}m"
+        if h > 0:
+            return f"{h}h {mi:02d}m"
+        return f"{mi}m {sec:02d}s"
+
+    # Raw integer centiseconds
+    if s.isdigit():
+        total_sec = int(s) // 100
+        d, rem = divmod(total_sec, 86400)
+        h, rem = divmod(rem, 3600)
+        mi, sec = divmod(rem, 60)
+        if d > 0:
+            return f"{d}d {h}h {mi:02d}m"
+        if h > 0:
+            return f"{h}h {mi:02d}m"
+        return f"{mi}m {sec:02d}s"
+
+    return s
 
 
 def _safe_float(val: Optional[str], divisor: float = 1.0) -> Optional[float]:
@@ -95,10 +152,12 @@ async def _poll_single_olt_locked(olt: Dict[str, Any]) -> Dict[str, Any]:
     try:
         # 1. System Info
         sys_res = await snmp_get(olt, list(SYSTEM_OIDS.values()))
+        raw_uptime = sys_res.get(SYSTEM_OIDS["sysUpTime"], "")
         sys_info = {
-            "sys_descr": sys_res.get(SYSTEM_OIDS["sysDescr"], ""),
-            "uptime": sys_res.get(SYSTEM_OIDS["sysUpTime"], ""),
-            "sys_name": sys_res.get(SYSTEM_OIDS["sysName"], olt.get("name", "")),
+            "sys_descr": clean_snmp_str(sys_res.get(SYSTEM_OIDS["sysDescr"], "")),
+            "uptime": format_uptime(raw_uptime),
+            "uptime_raw": raw_uptime,
+            "sys_name": clean_snmp_str(sys_res.get(SYSTEM_OIDS["sysName"], "")) or olt.get("name", ""),
         }
 
         # 2. Optional Health Info (only query non-empty OIDs)
@@ -114,23 +173,33 @@ async def _poll_single_olt_locked(olt: Dict[str, Any]) -> Dict[str, Any]:
             except SNMPError:
                 pass
 
-        # 3. PON Ports (sequential & best-effort)
+        # 3. PON Ports & Uplink Ports (sequential & best-effort)
         pon_ports: List[Dict[str, Any]] = []
+        uplink_ports: List[Dict[str, Any]] = []
         try:
             descrs = await snmp_walk(olt, PON_PORT_OIDS["port_descr"], use_bulk=USE_BULKWALK)
             statuses = await snmp_walk(olt, PON_PORT_OIDS["port_oper_status"], use_bulk=USE_BULKWALK)
-            for idx, descr in descrs.items():
-                if "pon" in descr.lower() or "epon" in descr.lower():
-                    st_raw = statuses.get(idx, "")
+            for idx in sorted(descrs.keys(), key=_index_sort_key):
+                descr = clean_snmp_str(descrs[idx])
+                st_raw = str(statuses.get(idx, "")).strip().lower()
+                port_status = "Up" if st_raw in ("1", "up") else "Down"
+                low = descr.lower()
+                if "pon" in low:
                     pon_ports.append({
                         "index": idx,
                         "name": descr,
-                        "status": "Up" if st_raw in ("1", "up", "Up") else "Down",
+                        "status": port_status,
+                    })
+                elif any(k in low for k in ("g", "eth", "sfp", "xge", "ge", "up", "fe")):
+                    uplink_ports.append({
+                        "index": idx,
+                        "name": descr,
+                        "status": port_status,
                     })
         except SNMPError:
             pass
 
-        # 4. ONU Table Walks - run SEQUENTIALLY per OLT so embedded HiOSO CPU doesn't choke
+        # 4. ONU Table Walks - run SEQUENTIALLY per OLT so embedded OLT CPU doesn't choke
         tables: Dict[str, Dict[str, str]] = {k: {} for k in ONU_TABLE_OIDS}
         primary_indices: Set[str] = set()
         for key, base_oid in ONU_TABLE_OIDS.items():
@@ -155,7 +224,7 @@ async def _poll_single_olt_locked(olt: Dict[str, Any]) -> Dict[str, Any]:
             status_label = ONU_STATUS_MAP.get(raw_status, "Unknown" if not raw_status else raw_status.title())
             rx_power = _safe_float(tables["onu_rx_power"].get(idx), OPTICAL_SCALE["rx_power_divisor"])
             tx_power = _safe_float(tables["onu_tx_power"].get(idx), OPTICAL_SCALE["tx_power_divisor"])
-            raw_name = tables["onu_name"].get(idx, "").strip()
+            raw_name = clean_snmp_str(tables["onu_name"].get(idx, ""))
 
             onus.append({
                 "index": idx,
@@ -196,6 +265,7 @@ async def _poll_single_olt_locked(olt: Dict[str, Any]) -> Dict[str, Any]:
             "system": sys_info,
             "health": health_info,
             "pon_ports": pon_ports,
+            "uplink_ports": uplink_ports,
             "onus": onus,
             "history": history,
         }
@@ -212,6 +282,7 @@ async def _poll_single_olt_locked(olt: Dict[str, Any]) -> Dict[str, Any]:
             "system": prev_snap.get("system", {}),
             "health": prev_snap.get("health", {}),
             "pon_ports": prev_snap.get("pon_ports", []),
+            "uplink_ports": prev_snap.get("uplink_ports", []),
             "onus": prev_snap.get("onus", []),
             "history": prev_snap.get("history", []),
         }

@@ -4,7 +4,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    APP_NAME: str = "HiOSO OLT Monitor"
+    APP_NAME: str = "Omina"
+    APP_SUBTITLE: str = "OLT Monitoring Administration"
     APP_ENV: str = "production"
     APP_HOST: str = "0.0.0.0"
     APP_PORT: int = 8000

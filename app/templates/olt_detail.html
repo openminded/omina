@@ -3,82 +3,312 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Detail OLT - {{ app_name }}</title>
+  <title>Detail OLT — {{ app_name }} | {{ app_subtitle }}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.tailwindcss.com"></script>
-  <script>tailwind.config = { darkMode: 'class' }</script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
+          }
+        }
+      }
+    }
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+  <style>
+    [x-cloak] { display: none !important; }
+    .chassis-faceplate {
+      background: linear-gradient(180deg, #272e3b 0%, #161b24 55%, #11151d 100%);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.1), 0 18px 40px -16px rgba(15,23,42,0.45);
+    }
+    .vent-grid {
+      background-image: radial-gradient(rgba(255,255,255,0.25) 1.1px, transparent 1.1px);
+      background-size: 6px 6px;
+    }
+  </style>
 </head>
-<body class="bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 min-h-screen">
-  <header class="sticky top-0 z-30 bg-white/80 dark:bg-slate-900/80 backdrop-blur border-b border-slate-200 dark:border-slate-800">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
-      <div class="flex items-center gap-3">
-        <a href="/" class="px-2.5 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-xs font-medium">← Kembali</a>
-        <div>
-          <h1 class="font-bold text-base sm:text-lg" x-text="olt.name || 'Loading...'"></h1>
-          <p class="text-xs text-slate-500 dark:text-slate-400 font-mono" x-text="(olt.host || '') + ':' + (olt.port || '')"></p>
+<body class="bg-[#F8FAFC] dark:bg-slate-950 text-slate-800 dark:text-slate-100 min-h-screen font-sans antialiased transition-colors">
+
+  <!-- Top Header -->
+  <header class="sticky top-0 z-30 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <a href="/" class="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold shrink-0 transition">
+          ← Dashboard
+        </a>
+        <div class="min-w-0">
+          <div class="flex items-center gap-2">
+            <h1 class="font-extrabold text-base sm:text-lg text-slate-900 dark:text-white truncate" x-text="olt.name || 'Loading...'"></h1>
+            <span class="hidden sm:inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400"
+              x-text="(olt.vendor || 'HiOSO') + ' • ' + (olt.detected_model || 'EPON')"></span>
+          </div>
+          <p class="text-[11px] text-slate-400 font-mono truncate" x-text="(olt.host || '') + ':' + (olt.port || '') + ' • {{ app_name }}'"></p>
         </div>
       </div>
-      <div class="flex items-center gap-2">
-        <button @click="pollNow()" :disabled="polling" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-50">
+
+      <div class="flex items-center gap-2 shrink-0">
+        <button @click="toggleTheme()" class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium">
+          <span x-text="dark ? '☀️' : '🌙'"></span>
+        </button>
+        <button @click="pollNow()" :disabled="polling"
+          class="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-semibold shadow-sm disabled:opacity-50 transition">
           <span x-text="polling ? 'Polling...' : '↻ Poll Sekarang'"></span>
         </button>
-        <a :href="'/api/export?fmt=csv&olt_id=' + oltId" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">CSV</a>
-        <a :href="'/api/export?fmt=json&olt_id=' + oltId" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-xs font-medium">JSON</a>
+        <a :href="'/api/export?fmt=csv&olt_id=' + oltId" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition">CSV</a>
+        <a :href="'/api/export?fmt=json&olt_id=' + oltId" class="px-3 py-1.5 rounded-xl bg-slate-800 dark:bg-slate-700 hover:bg-slate-900 text-white text-xs font-semibold transition">JSON</a>
       </div>
     </div>
   </header>
 
-  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-    <!-- System Info -->
-    <section class="grid grid-cols-1 md:grid-cols-4 gap-4">
-      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-        <p class="text-xs text-slate-500">Status OLT</p>
-        <p class="text-lg font-bold mt-1" :class="snapshot.status === 'up' ? 'text-emerald-500' : 'text-red-500'" x-text="(snapshot.status || 'pending').toUpperCase()"></p>
-        <p class="text-xs text-slate-400 mt-1" x-text="snapshot.system?.sys_name || '-'"></p>
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-7 space-y-6">
+
+    <!-- KPI Strip -->
+    <section class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.05)]">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Status Perangkat</p>
+        <div class="flex items-center gap-2 mt-2">
+          <span class="w-2.5 h-2.5 rounded-full" :class="snapshot.status === 'up' ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'"></span>
+          <p class="text-xl font-extrabold" :class="snapshot.status === 'up' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600'"
+            x-text="(snapshot.status || 'pending').toUpperCase()"></p>
+        </div>
+        <p class="text-xs text-slate-400 mt-1 truncate" x-text="snapshot.system?.sys_name || '-'"></p>
       </div>
-      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-        <p class="text-xs text-slate-500">Uptime</p>
-        <p class="text-sm font-mono font-semibold mt-1" x-text="snapshot.system?.uptime || '-'"></p>
+
+      <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.05)]">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Uptime OLT</p>
+        <p class="text-xl font-extrabold font-mono text-blue-600 dark:text-blue-400 mt-2" x-text="snapshot.system?.uptime || '-'"></p>
+        <p class="text-xs text-slate-400 mt-1" x-text="'Last poll: ' + formatDate(snapshot.last_polled)"></p>
       </div>
-      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-        <p class="text-xs text-slate-500">CPU / Memory / Temp</p>
-        <p class="text-sm font-semibold mt-1">
-          <span x-text="(snapshot.health?.cpu_usage ?? '-') + '%'"></span> /
-          <span x-text="(snapshot.health?.memory_usage ?? '-') + '%'"></span> /
-          <span x-text="(snapshot.health?.temperature ?? '-') + '°C'"></span>
+
+      <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.05)]">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">ONU Aktif</p>
+        <p class="text-xl font-extrabold text-slate-900 dark:text-white mt-2">
+          <span class="text-emerald-600 dark:text-emerald-400" x-text="onlineCount()"></span>
+          <span class="text-slate-300 dark:text-slate-700 font-normal">/</span>
+          <span x-text="(snapshot.onus || []).length"></span>
         </p>
+        <p class="text-xs text-slate-400 mt-1" x-text="offlineCount() + ' Offline / LOS'"></p>
       </div>
-      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-        <p class="text-xs text-slate-500">Total ONU</p>
-        <p class="text-lg font-bold mt-1" x-text="(snapshot.onus || []).length"></p>
+
+      <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.05)]">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Redaman Buruk</p>
+        <p class="text-xl font-extrabold text-amber-600 dark:text-amber-400 mt-2" x-text="poorRxCount()"></p>
+        <p class="text-xs text-slate-400 mt-1" x-text="'Threshold < {{ rx_warn }} dBm'"></p>
       </div>
     </section>
 
-    <!-- ONU Table -->
-    <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-      <div class="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-        <h2 class="font-semibold text-base">Daftar ONU</h2>
+    <!-- Realistic Interactive OLT Hardware Front-Panel Chassis -->
+    <section class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 shadow-[0_2px_12px_-4px_rgba(15,23,42,0.06)] space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-bold text-slate-900 dark:text-white">
+            Ilustrasi Panel Depan OLT — <span class="text-blue-600 dark:text-blue-400" x-text="(olt.vendor || 'HiOSO') + ' ' + (olt.detected_model || 'EPON') + ' (' + (olt.detected_pon_count || 4) + '-PON)'"></span>
+          </h2>
+          <p class="text-xs text-slate-400">Klik port PON pada ilustrasi perangkat di bawah untuk memfilter tabel ONU secara instan.</p>
+        </div>
+        <button x-show="ponFilter" @click="ponFilter = ''"
+          class="px-3 py-1 rounded-lg bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 text-xs font-semibold">
+          Filter aktif: <span x-text="ponFilter"></span> &times;
+        </button>
+      </div>
+
+      <!-- Brushed Metal Rack-Mount Faceplate -->
+      <div class="chassis-faceplate rounded-2xl p-4 sm:p-5 text-white border border-slate-700/80 overflow-x-auto">
+        <div class="min-w-[660px] flex items-stretch justify-between gap-5">
+          <!-- Left Rack Ear + Brand Silkscreen -->
+          <div class="flex items-center gap-4 shrink-0 pr-4 border-r border-white/10">
+            <!-- Rack Screw Holes -->
+            <div class="flex flex-col justify-between h-24 py-1">
+              <span class="w-2.5 h-2.5 rounded-full bg-slate-950 border border-slate-600 shadow-inner"></span>
+              <span class="w-2.5 h-2.5 rounded-full bg-slate-950 border border-slate-600 shadow-inner"></span>
+            </div>
+            <div class="flex flex-col justify-between h-24">
+              <div>
+                <div class="text-lg font-black tracking-widest uppercase text-white leading-none" x-text="olt.vendor || 'HiOSO'"></div>
+                <div class="text-[10px] font-semibold tracking-wider text-blue-400 mt-1" x-text="(olt.detected_model || 'HA7304') + ' EPON OLT'"></div>
+              </div>
+              <div class="text-[9px] font-mono text-slate-400 max-w-[140px] truncate" :title="snapshot.system?.sys_descr" x-text="snapshot.system?.sys_descr || 'SNMP Managed'"></div>
+              <!-- Status LEDs -->
+              <div class="flex items-center gap-3 text-[9px] font-mono text-slate-300">
+                <span class="inline-flex items-center gap-1">
+                  <span class="w-2 h-2 rounded-full" :class="snapshot.status === 'up' ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-rose-500'"></span>PWR
+                </span>
+                <span class="inline-flex items-center gap-1">
+                  <span class="w-2 h-2 rounded-full" :class="snapshot.status === 'up' ? 'bg-sky-400 shadow-[0_0_8px_#38bdf8]' : 'bg-slate-600'"></span>SYS
+                </span>
+                <span class="inline-flex items-center gap-1">
+                  <span class="w-2 h-2 rounded-full" :class="poorRxCount() > 0 ? 'bg-amber-400 shadow-[0_0_8px_#fbbf24]' : 'bg-slate-600'"></span>ALM
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Center: Ventilation + PON SFP Ports Bank -->
+          <div class="flex-1 flex flex-col justify-between gap-2.5">
+            <!-- Top Ventilation Strip -->
+            <div class="flex items-center justify-between gap-3">
+              <div class="h-3.5 flex-1 vent-grid rounded opacity-70"></div>
+              <span class="text-[9px] font-mono uppercase tracking-widest text-slate-400 shrink-0">PON SFP INTERFACES</span>
+            </div>
+
+            <!-- PON SFP Cages -->
+            <div class="flex flex-wrap items-center gap-2.5">
+              <template x-for="p in ponSummary" :key="p.pon_port">
+                <button type="button" @click="ponFilter = (ponFilter === p.pon_port ? '' : p.pon_port)"
+                  class="group flex flex-col items-center rounded-xl px-2.5 py-2 border transition cursor-pointer min-w-[74px]"
+                  :class="ponFilter === p.pon_port
+                    ? 'bg-blue-600/25 border-blue-400 ring-2 ring-blue-400/50'
+                    : (p.status === 'Up'
+                      ? (p.crit_rx > 0 ? 'bg-slate-900/90 border-amber-500/60 hover:bg-slate-800' : 'bg-slate-900/90 border-emerald-500/45 hover:bg-slate-800')
+                      : 'bg-slate-900/70 border-slate-700 hover:bg-slate-800')">
+                  <!-- Port Label + Link LED -->
+                  <div class="w-full flex items-center justify-between gap-1 mb-1.5">
+                    <span class="text-[9px] font-mono font-bold text-slate-300" x-text="'PON ' + p.pon_num"></span>
+                    <span class="w-2 h-2 rounded-full"
+                      :class="p.status === 'Up' ? (p.crit_rx > 0 ? 'bg-amber-400 shadow-[0_0_6px_#fbbf24]' : 'bg-emerald-400 shadow-[0_0_6px_#34d399]') : 'bg-slate-600'"></span>
+                  </div>
+                  <!-- Realistic SFP Cage Graphic -->
+                  <div class="w-11 h-7 rounded bg-slate-950 border border-slate-600 flex items-center justify-center relative shadow-inner">
+                    <div class="w-7 h-4 rounded-[2px] border flex items-center justify-center gap-1"
+                      :class="p.status === 'Up' ? 'border-emerald-400/70 bg-emerald-500/10' : 'border-slate-700 bg-slate-900'">
+                      <span class="w-1.5 h-1.5 rounded-full" :class="p.status === 'Up' ? 'bg-blue-400/80' : 'bg-slate-700'"></span>
+                      <span class="w-1.5 h-1.5 rounded-full" :class="p.status === 'Up' ? 'bg-emerald-400/80' : 'bg-slate-700'"></span>
+                    </div>
+                    <!-- SFP Bail Latch -->
+                    <div class="absolute -bottom-0.5 w-5 h-1 rounded-full bg-slate-400/70"></div>
+                  </div>
+                  <!-- Live Metrics Under Port -->
+                  <div class="mt-1.5 text-center leading-tight">
+                    <div class="text-[10px] font-mono font-bold" :class="p.online > 0 ? 'text-emerald-300' : 'text-slate-500'"
+                      x-text="p.online + '/' + p.total + ' ONU'"></div>
+                    <div class="text-[9px] font-mono text-slate-400" x-text="p.avg_rx !== null ? (p.avg_rx + ' dBm') : 'no DDM'"></div>
+                  </div>
+                </button>
+              </template>
+            </div>
+          </div>
+
+          <!-- Right: Uplink SFP + Stacked RJ45 GE / MGMT + Power Terminal -->
+          <div class="flex items-stretch gap-3 pl-4 border-l border-white/10 shrink-0">
+            <!-- SFP Uplinks (shown for 4-PON and above, like HA7304) -->
+            <div x-show="(olt.detected_pon_count || 4) >= 4" class="flex flex-col justify-end gap-1.5">
+              <span class="text-[8px] font-mono text-slate-400 text-center uppercase">Uplink SFP</span>
+              <div class="flex items-center gap-1.5">
+                <template x-for="s in [1, 2]" :key="s">
+                  <div class="flex flex-col items-center bg-slate-900/90 border border-slate-700 rounded-lg px-2 py-1.5">
+                    <span class="w-1.5 h-1.5 rounded-full mb-1" :class="uplinkStatus('SFP', s) === 'Up' ? 'bg-emerald-400 shadow-[0_0_5px_#34d399]' : 'bg-slate-600'"></span>
+                    <div class="w-7 h-5 rounded-sm bg-slate-950 border border-slate-600 flex items-center justify-center">
+                      <div class="w-4 h-2.5 border border-slate-700 rounded-[1px]"></div>
+                    </div>
+                    <span class="text-[8px] font-mono text-slate-400 mt-1" x-text="'SFP' + s"></span>
+                  </div>
+                </template>
+              </div>
+            </div>
+
+            <!-- RJ45 Uplink / GE / MGMT Grid -->
+            <div class="flex flex-col justify-end gap-1.5">
+              <span class="text-[8px] font-mono text-slate-400 text-center uppercase">GE / MGMT</span>
+              <div class="grid grid-cols-2 gap-1.5">
+                <template x-for="(u, idx) in displayUplinks()" :key="idx">
+                  <div :title="u.name + ' — ' + u.status"
+                    class="flex flex-col items-center bg-slate-900/90 border rounded-md px-2 py-1"
+                    :class="u.status === 'Up' ? 'border-emerald-500/45' : 'border-slate-700'">
+                    <div class="flex items-center gap-1 mb-0.5">
+                      <span class="w-1.5 h-1.5 rounded-full" :class="u.status === 'Up' ? 'bg-emerald-400 shadow-[0_0_4px_#34d399]' : 'bg-slate-600'"></span>
+                      <span class="text-[8px] font-mono text-slate-300" x-text="u.short"></span>
+                    </div>
+                    <div class="w-5 h-4 rounded-[2px] bg-slate-950 border border-slate-600 flex items-end justify-center pb-0.5">
+                      <div class="w-3 h-1 rounded-[1px]" :class="u.status === 'Up' ? 'bg-amber-400/80' : 'bg-slate-700'"></div>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+
+            <!-- Right Rack Screw Holes -->
+            <div class="flex flex-col justify-between h-24 py-1 pl-1">
+              <span class="w-2.5 h-2.5 rounded-full bg-slate-950 border border-slate-600 shadow-inner"></span>
+              <span class="w-2.5 h-2.5 rounded-full bg-slate-950 border border-slate-600 shadow-inner"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- OLT Analytics Charts -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      <div class="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.05)]">
+        <div class="flex items-center justify-between mb-3">
+          <div>
+            <h2 class="text-sm font-bold text-slate-900 dark:text-white">Distribusi ONU per PON Port</h2>
+            <p class="text-[11px] text-slate-400">Online vs Offline pada setiap interface PON</p>
+          </div>
+          <span class="text-[11px] font-mono text-blue-600 dark:text-blue-400" x-text="ponSummary.length + ' PON'"></span>
+        </div>
+        <div class="relative h-52">
+          <canvas id="ponLoadChart"></canvas>
+        </div>
+      </div>
+
+      <div class="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.05)]">
+        <div class="flex items-center justify-between mb-3">
+          <div>
+            <h2 class="text-sm font-bold text-slate-900 dark:text-white">Kualitas Redaman Optik (Rx)</h2>
+            <p class="text-[11px] text-slate-400">Sebaran dBm pada OLT ini</p>
+          </div>
+          <span class="text-[11px] font-mono text-slate-400">dBm</span>
+        </div>
+        <div class="relative h-52">
+          <canvas id="oltRxChart"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- Full ONU Table -->
+    <section class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl overflow-hidden shadow-[0_2px_10px_-4px_rgba(15,23,42,0.05)]">
+      <div class="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="font-bold text-base text-slate-900 dark:text-white">
+            Daftar ONU <span class="text-blue-600 dark:text-blue-400" x-text="'(' + filteredOnus().length + ')'"></span>
+          </h2>
+          <p class="text-xs text-slate-400">Indikator warna: Hijau Normal • Kuning Warning (&lt; {{ rx_warn }} dBm) • Merah Kritis (&lt; {{ rx_crit }} dBm)</p>
+        </div>
         <div class="flex flex-wrap gap-2">
-          <input type="text" x-model="search" placeholder="Cari MAC / Nama..." class="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs" />
-          <select x-model="ponFilter" class="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs">
+          <input type="text" x-model="search" placeholder="Cari MAC / Pelanggan..."
+            class="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs focus:border-blue-500 focus:outline-none" />
+          <select x-model="ponFilter" class="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs focus:border-blue-500 focus:outline-none">
             <option value="">Semua PON</option>
             <template x-for="p in uniquePons()" :key="p">
               <option :value="p" x-text="p"></option>
             </template>
           </select>
-          <select x-model="statusFilter" class="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs">
+          <select x-model="statusFilter" class="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs focus:border-blue-500 focus:outline-none">
             <option value="">Semua Status</option>
             <option value="Online">Online</option>
             <option value="Offline">Offline</option>
             <option value="LOS">LOS</option>
             <option value="Dying Gasp">Dying Gasp</option>
           </select>
+          <select x-model="rxFilter" class="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs focus:border-blue-500 focus:outline-none">
+            <option value="">Semua Redaman</option>
+            <option value="poor">Buruk (&lt; {{ rx_warn }} dBm)</option>
+            <option value="critical">Kritis (&lt; {{ rx_crit }} dBm)</option>
+          </select>
         </div>
       </div>
 
       <div class="overflow-x-auto">
         <table class="w-full text-xs text-left">
-          <thead class="bg-slate-50 dark:bg-slate-800/60 uppercase text-slate-500 dark:text-slate-400">
+          <thead class="bg-slate-50/90 dark:bg-slate-800/60 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/80 dark:border-slate-800">
             <tr>
               <th class="px-4 py-3">PON / Index</th>
               <th class="px-4 py-3">MAC Address</th>
@@ -91,61 +321,70 @@
               <th class="px-4 py-3">Last Down</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
             <template x-for="onu in filteredOnus()" :key="onu.index">
-              <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                <td class="px-4 py-2.5 font-mono" x-text="onu.pon_port + ' (' + onu.index + ')'"></td>
-                <td class="px-4 py-2.5 font-mono" x-text="onu.mac || '-'"></td>
-                <td class="px-4 py-2.5 font-medium" x-text="onu.name"></td>
+              <tr class="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition">
+                <td class="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400" x-text="onu.pon_port + ' (' + onu.index + ')'"></td>
+                <td class="px-4 py-2.5 font-mono text-slate-700 dark:text-slate-300" x-text="onu.mac || '-'"></td>
+                <td class="px-4 py-2.5 font-semibold text-slate-800 dark:text-slate-200" x-text="onu.name"></td>
                 <td class="px-4 py-2.5">
-                  <span class="px-2 py-0.5 rounded-full font-medium"
-                    :class="onu.status === 'Online' ? 'bg-emerald-500/15 text-emerald-500' : 'bg-red-500/15 text-red-500'"
+                  <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                    :class="onu.status === 'Online' ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-400'"
                     x-text="onu.status"></span>
                 </td>
-                <td class="px-4 py-2.5 font-mono font-semibold" :class="rxColor(onu.rx_power)"
-                  x-text="onu.rx_power !== null ? onu.rx_power + ' dBm' : '-'"></td>
-                <td class="px-4 py-2.5 font-mono" x-text="onu.tx_power !== null ? onu.tx_power + ' dBm' : '-'"></td>
-                <td class="px-4 py-2.5" x-text="(onu.temperature ?? '-') + '°C / ' + (onu.voltage ?? '-') + 'V'"></td>
-                <td class="px-4 py-2.5" x-text="onu.distance !== null ? onu.distance + ' m' : '-'"></td>
+                <td class="px-4 py-2.5 font-mono">
+                  <span class="px-2 py-0.5 rounded-md font-semibold" :class="rxBadge(onu.rx_power)"
+                    x-text="onu.rx_power !== null ? onu.rx_power + ' dBm' : '-'"></span>
+                </td>
+                <td class="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400" x-text="onu.tx_power !== null ? onu.tx_power + ' dBm' : '-'"></td>
+                <td class="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400" x-text="(onu.temperature ?? '-') + '°C / ' + (onu.voltage ?? '-') + 'V'"></td>
+                <td class="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-300" x-text="onu.distance !== null ? onu.distance + ' m' : '-'"></td>
                 <td class="px-4 py-2.5 text-slate-400">
                   <div x-text="onu.last_down_time || '-'"></div>
                   <div class="text-[11px]" x-text="onu.last_down_cause || ''"></div>
                 </td>
               </tr>
             </template>
+            <tr x-show="filteredOnus().length === 0">
+              <td colspan="9" class="px-4 py-8 text-center text-slate-400">Tidak ada ONU yang cocok.</td>
+            </tr>
           </tbody>
         </table>
       </div>
     </section>
 
     <!-- Status Change History -->
-    <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-      <div class="p-4 border-b border-slate-200 dark:border-slate-800">
-        <h2 class="font-semibold text-base">Riwayat Perubahan Status ONU (Ring Buffer)</h2>
+    <section class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl overflow-hidden shadow-[0_2px_10px_-4px_rgba(15,23,42,0.05)]">
+      <div class="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800">
+        <h2 class="font-bold text-sm text-slate-900 dark:text-white">Riwayat Perubahan Status ONU <span class="text-slate-400 font-normal">(Ring Buffer)</span></h2>
       </div>
       <div class="overflow-x-auto max-h-64">
         <table class="w-full text-xs text-left">
-          <thead class="bg-slate-50 dark:bg-slate-800/60 uppercase text-slate-500">
+          <thead class="bg-slate-50/90 dark:bg-slate-800/60 text-[11px] uppercase text-slate-500">
             <tr>
-              <th class="px-4 py-2">Waktu</th>
-              <th class="px-4 py-2">ONU</th>
-              <th class="px-4 py-2">MAC</th>
-              <th class="px-4 py-2">Perubahan</th>
+              <th class="px-4 py-2.5">Waktu</th>
+              <th class="px-4 py-2.5">ONU</th>
+              <th class="px-4 py-2.5">MAC</th>
+              <th class="px-4 py-2.5">Perubahan</th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
             <template x-for="(h, i) in (snapshot.history || []).slice().reverse()" :key="i">
               <tr>
-                <td class="px-4 py-2 text-slate-400" x-text="new Date(h.timestamp).toLocaleString('id-ID')"></td>
-                <td class="px-4 py-2 font-medium" x-text="h.onu_name"></td>
-                <td class="px-4 py-2 font-mono" x-text="h.mac"></td>
+                <td class="px-4 py-2 text-slate-400 font-mono" x-text="new Date(h.timestamp).toLocaleString('id-ID')"></td>
+                <td class="px-4 py-2 font-semibold" x-text="h.onu_name"></td>
+                <td class="px-4 py-2 font-mono text-slate-500" x-text="h.mac || '-'"></td>
                 <td class="px-4 py-2">
-                  <span x-text="h.from_status"></span> → <span class="font-semibold" x-text="h.to_status"></span>
+                  <span class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800" x-text="h.from_status"></span>
+                  <span class="mx-1 text-slate-400">→</span>
+                  <span class="px-2 py-0.5 rounded font-semibold"
+                    :class="h.to_status === 'Online' ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400' : 'bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-400'"
+                    x-text="h.to_status"></span>
                 </td>
               </tr>
             </template>
             <tr x-show="!(snapshot.history || []).length">
-              <td colspan="4" class="px-4 py-4 text-center text-slate-400">Belum ada perubahan status tercatat.</td>
+              <td colspan="4" class="px-4 py-5 text-center text-slate-400">Belum ada perubahan status tercatat.</td>
             </tr>
           </tbody>
         </table>
@@ -154,26 +393,46 @@
   </main>
 
   <script>
+    let _ponLoadChart = null;
+    let _oltRxChart = null;
+
     function oltDetailApp() {
       return {
-        dark: localStorage.getItem('theme') !== 'light',
+        dark: localStorage.getItem('omina_theme') === 'dark',
         oltId: '{{ olt_id }}',
         olt: {},
         snapshot: {},
+        ponSummary: [],
+        rxDistribution: {},
         search: '',
         ponFilter: '',
         statusFilter: '',
+        rxFilter: '',
         polling: false,
+
         async init() {
+          const params = new URLSearchParams(window.location.search);
+          if (params.get('pon')) this.ponFilter = params.get('pon');
           await this.load();
         },
+
+        toggleTheme() {
+          this.dark = !this.dark;
+          localStorage.setItem('omina_theme', this.dark ? 'dark' : 'light');
+          this.$nextTick(() => this.renderCharts());
+        },
+
         async load() {
           const res = await fetch(`/api/olts/${this.oltId}/detail`);
           if (res.status === 401) { window.location.href = '/login'; return; }
           const data = await res.json();
           this.olt = data.olt || {};
           this.snapshot = data.snapshot || {};
+          this.ponSummary = data.pon_summary || [];
+          this.rxDistribution = data.rx_distribution || {};
+          this.$nextTick(() => this.renderCharts());
         },
+
         async pollNow() {
           this.polling = true;
           try {
@@ -183,23 +442,125 @@
             this.polling = false;
           }
         },
-        uniquePons() {
-          return [...new Set((this.snapshot.onus || []).map(o => o.pon_port))];
+
+        onlineCount() {
+          return (this.snapshot.onus || []).filter(o => o.status === 'Online').length;
         },
+
+        offlineCount() {
+          return (this.snapshot.onus || []).length - this.onlineCount();
+        },
+
+        poorRxCount() {
+          return (this.snapshot.onus || []).filter(o => o.rx_power !== null && o.rx_power < {{ rx_warn }}).length;
+        },
+
+        displayUplinks() {
+          const ups = this.snapshot.uplink_ports || [];
+          if (ups.length > 0) {
+            return ups.slice(0, 4).map((u, i) => ({
+              name: u.name,
+              short: (u.name || ('G' + (i + 1))).replace(/GigabitEthernet|Ethernet/i, 'G').slice(0, 4),
+              status: u.status
+            }));
+          }
+          const cnt = (this.olt.detected_pon_count || 4) <= 2 ? 2 : 4;
+          return Array.from({ length: cnt }, (_, i) => ({
+            name: 'GE ' + (i + 1),
+            short: 'G' + (i + 1),
+            status: this.snapshot.status === 'up' && i === 0 ? 'Up' : 'Down'
+          }));
+        },
+
+        uplinkStatus(prefix, idx) {
+          const ups = this.snapshot.uplink_ports || [];
+          const hit = ups.find(u => (u.name || '').toUpperCase().includes(prefix) && (u.name || '').includes(String(idx)));
+          return hit ? hit.status : 'Down';
+        },
+
+        renderCharts() {
+          const tickColor = this.dark ? '#94a3b8' : '#64748b';
+          const gridColor = this.dark ? 'rgba(148,163,184,0.1)' : 'rgba(15,23,42,0.06)';
+
+          const pCtx = document.getElementById('ponLoadChart');
+          if (pCtx) {
+            if (_ponLoadChart) _ponLoadChart.destroy();
+            _ponLoadChart = new Chart(pCtx, {
+              type: 'bar',
+              data: {
+                labels: this.ponSummary.map(p => p.pon_port),
+                datasets: [
+                  { label: 'Online', data: this.ponSummary.map(p => p.online), backgroundColor: '#2563eb', borderRadius: 6, maxBarThickness: 36 },
+                  { label: 'Offline', data: this.ponSummary.map(p => p.offline), backgroundColor: '#f43f5e', borderRadius: 6, maxBarThickness: 36 }
+                ]
+              },
+              options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                  legend: { position: 'bottom', labels: { color: tickColor, boxWidth: 10, font: { size: 11 } } }
+                },
+                scales: {
+                  x: { stacked: true, ticks: { color: tickColor, font: { size: 11 } }, grid: { display: false } },
+                  y: { stacked: true, ticks: { color: tickColor, font: { size: 11 } }, grid: { color: gridColor }, beginAtZero: true }
+                }
+              }
+            });
+          }
+
+          const rCtx = document.getElementById('oltRxChart');
+          if (rCtx) {
+            const rd = this.rxDistribution || {};
+            if (_oltRxChart) _oltRxChart.destroy();
+            _oltRxChart = new Chart(rCtx, {
+              type: 'doughnut',
+              data: {
+                labels: ['Excellent (> -20)', 'Normal (-20..-25)', 'Warning (-25..-27)', 'Critical (< -27)', 'N/A'],
+                datasets: [{
+                  data: [rd.excellent || 0, rd.normal || 0, rd.warning || 0, rd.critical || 0, rd.na || 0],
+                  backgroundColor: ['#10b981', '#3b82f6', '#f59e0b', '#f43f5e', '#94a3b8'],
+                  borderWidth: 0,
+                  hoverOffset: 4
+                }]
+              },
+              options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                cutout: '65%',
+                plugins: {
+                  legend: { position: 'right', labels: { color: tickColor, boxWidth: 10, font: { size: 11 } } }
+                }
+              }
+            });
+          }
+        },
+
+        uniquePons() {
+          return [...new Set((this.snapshot.onus || []).map(o => o.pon_port))].sort();
+        },
+
         filteredOnus() {
           const q = this.search.toLowerCase();
           return (this.snapshot.onus || []).filter(o => {
             if (this.ponFilter && o.pon_port !== this.ponFilter) return false;
             if (this.statusFilter && o.status !== this.statusFilter) return false;
+            if (this.rxFilter === 'poor' && (o.rx_power === null || o.rx_power >= {{ rx_warn }})) return false;
+            if (this.rxFilter === 'critical' && (o.rx_power === null || o.rx_power >= {{ rx_crit }})) return false;
             if (q && !(o.mac || '').toLowerCase().includes(q) && !(o.name || '').toLowerCase().includes(q)) return false;
             return true;
           });
         },
-        rxColor(rx) {
-          if (rx === null || rx === undefined) return 'text-slate-400';
-          if (rx < {{ rx_crit }}) return 'text-red-500';
-          if (rx < {{ rx_warn }}) return 'text-amber-500';
-          return 'text-emerald-500';
+
+        rxBadge(rx) {
+          if (rx === null || rx === undefined) return 'bg-slate-100 dark:bg-slate-800 text-slate-400';
+          if (rx < {{ rx_crit }}) return 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-400';
+          if (rx < {{ rx_warn }}) return 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400';
+          return 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
+        },
+
+        formatDate(iso) {
+          if (!iso) return '-';
+          return new Date(iso).toLocaleString('id-ID');
         }
       }
     }
