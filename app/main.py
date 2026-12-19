@@ -27,6 +27,7 @@ from app.integrations.customer_sync import (
     enrich_onu_with_customer,
     load_customer_cache,
     sync_customers_from_api,
+    test_customer_api_connection,
 )
 from app.poller.snmp_client import SNMPError, format_mac, snmp_get
 from app.poller.worker import clean_snmp_str, format_uptime, poll_single_olt, poller_worker
@@ -382,6 +383,49 @@ async def api_update_settings(payload: AppSettingsPayload, user: str = Depends(r
     return {"settings": _mask_app_settings(data)}
 
 
+def _count_matched_onus(by_mac: Dict[str, Dict[str, Any]]) -> tuple[int, int]:
+    storage = get_storage()
+    olts = _load_olts()
+    total_onus = 0
+    matched_onus = 0
+    for olt in olts:
+        snap = storage.read_json(_snap_file(olt["id"]), default={}) or {}
+        for onu in snap.get("onus", []) or []:
+            total_onus += 1
+            mac = format_mac(onu.get("mac", ""))
+            if mac and mac in by_mac:
+                matched_onus += 1
+    return matched_onus, total_onus
+
+
+@app.post("/api/customers/test")
+async def api_test_customers(
+    payload: Optional[CustomerSyncPayload] = None,
+    user: str = Depends(require_user),
+):
+    cfg = _load_app_settings()
+    url = (payload.customer_api_url if payload and payload.customer_api_url is not None else cfg.get("customer_api_url", "")).strip()
+    token = payload.customer_api_token if (payload and payload.customer_api_token is not None) else cfg.get("customer_api_token", "")
+    if token == "••••••":
+        token = cfg.get("customer_api_token", "")
+
+    try:
+        res = await test_customer_api_connection(url, token)
+    except CustomerSyncError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+    matched_onus, total_onus = _count_matched_onus(res["by_mac"])
+    return {
+        "ok": True,
+        "resolved_url": res["resolved_url"],
+        "latency_ms": res["latency_ms"],
+        "total_customers": res["total_customers"],
+        "matched_onus": matched_onus,
+        "total_onus": total_onus,
+        "sample_names": res["sample_names"],
+    }
+
+
 @app.post("/api/customers/sync")
 async def api_sync_customers(
     payload: Optional[CustomerSyncPayload] = None,
@@ -404,18 +448,7 @@ async def api_sync_customers(
     except CustomerSyncError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
-    by_mac = cache.get("by_mac", {})
-    storage = get_storage()
-    olts = _load_olts()
-    total_onus = 0
-    matched_onus = 0
-    for olt in olts:
-        snap = storage.read_json(_snap_file(olt["id"]), default={}) or {}
-        for onu in snap.get("onus", []) or []:
-            total_onus += 1
-            mac = format_mac(onu.get("mac", ""))
-            if mac and mac in by_mac:
-                matched_onus += 1
+    matched_onus, total_onus = _count_matched_onus(cache.get("by_mac", {}))
 
     return {
         "ok": True,

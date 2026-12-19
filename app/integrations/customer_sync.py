@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -213,6 +214,27 @@ def _fetch_json_sync(url: str, token: str = "", timeout: int = 15) -> Any:
         raise CustomerSyncError(f"Respon API Customer bukan JSON valid: {exc}") from exc
     except Exception as exc:
         raise CustomerSyncError(f"Gagal sync API Customer: {exc}") from exc
+
+
+async def test_customer_api_connection(url: str, token: str = "", timeout: int = 10) -> Dict[str, Any]:
+    """Test reachability and JSON format of external Customer API without saving cache."""
+    clean_url = normalize_customer_api_url(url)
+    if not clean_url:
+        raise CustomerSyncError("URL / Domain / IP API Customer belum diisi.")
+
+    started = time.monotonic()
+    payload = await asyncio.to_thread(_fetch_json_sync, clean_url, token, timeout)
+    latency_ms = int((time.monotonic() - started) * 1000)
+    by_mac = _extract_by_mac(payload)
+    sample_names = [rec["name"] for rec in list(by_mac.values())[:3] if rec.get("name")]
+
+    return {
+        "resolved_url": clean_url,
+        "latency_ms": latency_ms,
+        "total_customers": len(by_mac),
+        "by_mac": by_mac,
+        "sample_names": sample_names,
+    }
 
 
 async def sync_customers_from_api(url: str, token: str = "", timeout: int = 15) -> Dict[str, Any]:
