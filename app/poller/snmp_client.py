@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import get_settings
 
-logger = logging.getLogger("hioso.snmp")
+logger = logging.getLogger("omina.snmp")
 
 
 class SNMPError(Exception):
@@ -25,7 +25,7 @@ def _build_snmp_args(
     v3_priv_protocol: str = "DES",
     v3_priv_password: str = "",
     timeout: int = 5,
-    retries: int = 1,
+    retries: int = 2,
 ) -> List[str]:
     args = [
         "-On",        # Numeric OIDs for reliable parsing
@@ -106,13 +106,13 @@ async def _run_snmp_cmd(
     return out_str
 
 
-async def snmp_get(olt: Dict[str, Any], oids: List[str]) -> Dict[str, str]:
+async def snmp_get(olt: Dict[str, Any], oids: List[str], retries_override: Optional[int] = None) -> Dict[str, str]:
     valid_oids = [o for o in oids if o]
     if not valid_oids:
         return {}
     settings = get_settings()
     timeout = int(olt.get("timeout", settings.SNMP_TIMEOUT))
-    retries = int(settings.SNMP_RETRIES)
+    retries = retries_override if retries_override is not None else max(int(settings.SNMP_RETRIES), 2)
     base_args = _build_snmp_args(
         host=olt["host"],
         port=int(olt.get("port", 161)),
@@ -127,7 +127,6 @@ async def snmp_get(olt: Dict[str, Any], oids: List[str]) -> Dict[str, str]:
         timeout=timeout,
         retries=retries,
     )
-    # Allow net-snmp's own timeout*(retries+1) to finish cleanly so real stderr is captured
     proc_timeout = timeout * (retries + 1) + 5
     output = await _run_snmp_cmd("snmpget", base_args + valid_oids, proc_timeout=proc_timeout)
     result: Dict[str, str] = {}
@@ -143,40 +142,57 @@ async def snmp_walk(
     olt: Dict[str, Any],
     base_oid: str,
     use_bulk: bool = False,
+    max_repetitions: int = 10,
 ) -> Dict[str, str]:
     if not base_oid:
         return {}
     settings = get_settings()
     timeout = int(olt.get("timeout", settings.SNMP_TIMEOUT))
-    retries = int(settings.SNMP_RETRIES)
+    retries = max(int(settings.SNMP_RETRIES), 2)
     ver = olt.get("snmp_version", "2c").lower().strip()
-    cmd = "snmpbulkwalk" if (use_bulk and ver in ("2c", "v2c", "2", "3", "v3")) else "snmpwalk"
+    can_bulk = use_bulk and ver in ("2c", "v2c", "2", "3", "v3")
+    cmd = "snmpbulkwalk" if can_bulk else "snmpwalk"
 
-    base_args = _build_snmp_args(
-        host=olt["host"],
-        port=int(olt.get("port", 161)),
-        version=ver,
-        community=olt.get("community", "public"),
-        v3_username=olt.get("v3_username", ""),
-        v3_security_level=olt.get("v3_security_level", "authPriv"),
-        v3_auth_protocol=olt.get("v3_auth_protocol", "MD5"),
-        v3_auth_password=olt.get("v3_auth_password", ""),
-        v3_priv_protocol=olt.get("v3_priv_protocol", "DES"),
-        v3_priv_password=olt.get("v3_priv_password", ""),
-        timeout=timeout,
-        retries=retries,
-    )
-    if cmd == "snmpbulkwalk":
-        base_args = ["-Cr5"] + base_args
+    def _make_args(is_bulk: bool) -> List[str]:
+        args = _build_snmp_args(
+            host=olt["host"],
+            port=int(olt.get("port", 161)),
+            version=ver,
+            community=olt.get("community", "public"),
+            v3_username=olt.get("v3_username", ""),
+            v3_security_level=olt.get("v3_security_level", "authPriv"),
+            v3_auth_protocol=olt.get("v3_auth_protocol", "MD5"),
+            v3_auth_password=olt.get("v3_auth_password", ""),
+            v3_priv_protocol=olt.get("v3_priv_protocol", "DES"),
+            v3_priv_password=olt.get("v3_priv_password", ""),
+            timeout=timeout,
+            retries=retries,
+        )
+        if is_bulk:
+            args = [f"-Cr{max_repetitions}"] + args
+        return args
 
-    # Generous overall timeout for walking large ONU/DDM tables (e.g. 120+ ONUs)
-    proc_timeout = max(timeout * (retries + 1) + 15, 90)
-    output = await _run_snmp_cmd(
-        cmd,
-        base_args + [base_oid],
-        proc_timeout=proc_timeout,
-        allow_partial=True,
-    )
+    proc_timeout = max(timeout * (retries + 1) + 20, 120)
+    try:
+        output = await _run_snmp_cmd(
+            cmd,
+            _make_args(can_bulk) + [base_oid],
+            proc_timeout=proc_timeout,
+            allow_partial=True,
+        )
+    except SNMPError:
+        if can_bulk:
+            # Automatic fallback to gentle snmpwalk if OLT rejects/times out on bulkwalk
+            logger.info("Bulkwalk failed on %s (%s); falling back to snmpwalk", olt.get("host"), base_oid)
+            output = await _run_snmp_cmd(
+                "snmpwalk",
+                _make_args(False) + [base_oid],
+                proc_timeout=proc_timeout,
+                allow_partial=True,
+            )
+        else:
+            raise
+
     result: Dict[str, str] = {}
     prefix = base_oid.lstrip(".") + "."
     for line in output.splitlines():

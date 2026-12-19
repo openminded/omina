@@ -10,19 +10,24 @@ from app.config import get_settings
 from app.poller.snmp_client import SNMPError, format_mac, snmp_get, snmp_walk
 from app.storage.crypto_storage import get_storage
 from config.hioso_oids import (
+    BULK_REPETITIONS,
+    DDM_EXTRA_EVERY_N_POLLS,
+    DDM_EXTRA_KEYS,
+    FAST_BULK_KEYS,
+    INTER_WALK_DELAY,
     OLT_HEALTH_OIDS,
     ONU_STATUS_MAP,
     ONU_TABLE_OIDS,
     OPTICAL_SCALE,
     PON_PORT_OIDS,
     SYSTEM_OIDS,
-    USE_BULKWALK,
 )
 
 logger = logging.getLogger("omina.poller")
 
 # Prevent overlapping polls to the same OLT (crucial for embedded OLT CPUs)
 _olt_poll_locks: Dict[str, asyncio.Lock] = {}
+_olt_poll_counts: Dict[str, int] = {}
 
 
 def _get_olt_lock(olt_id: str) -> asyncio.Lock:
@@ -42,16 +47,11 @@ def clean_snmp_str(val: Optional[str]) -> str:
 def format_uptime(raw: Optional[str]) -> str:
     """
     Convert SNMP sysUpTime strings to crisp human-readable uptime (e.g. '10d 19h 01m').
-    Supports:
-      - '10:19:01:20.00' (net-snmp -Oq format: days:hours:mins:secs.cc)
-      - 'Timeticks: (93248000) 10 days, 19:01:20.00'
-      - '93248000' (raw timeticks in centiseconds)
     """
     if not raw:
         return "-"
     s = str(raw).strip()
 
-    # Format: "10:19:01:20.00" (d:h:m:s)
     m = re.match(r"^(\d+):(\d+):(\d+):(\d+)(?:\.\d+)?$", s)
     if m:
         d, h, mi, sec = (int(x) for x in m.groups())
@@ -61,7 +61,6 @@ def format_uptime(raw: Optional[str]) -> str:
             return f"{h}h {mi:02d}m"
         return f"{mi}m {sec:02d}s"
 
-    # Format: "Timeticks: (93248000) 10 days, 19:01:20.00" or "10 days, 19:01:20.00"
     m = re.search(r"(?:(\d+)\s+days?,\s*)?(\d+):(\d+):(\d+)", s)
     if m:
         d = int(m.group(1) or 0)
@@ -72,7 +71,6 @@ def format_uptime(raw: Optional[str]) -> str:
             return f"{h}h {mi:02d}m"
         return f"{mi}m {sec:02d}s"
 
-    # Raw integer centiseconds
     if s.isdigit():
         total_sec = int(s) // 100
         d, rem = divmod(total_sec, 86400)
@@ -133,25 +131,39 @@ def _index_sort_key(index: str) -> Tuple[int, ...]:
     return tuple(parts)
 
 
-async def poll_single_olt(olt: Dict[str, Any]) -> Dict[str, Any]:
-    """Poll a single OLT sequentially per-table and return its snapshot dictionary."""
+async def poll_single_olt(olt: Dict[str, Any], full_ddm: bool = False) -> Dict[str, Any]:
+    """Poll a single OLT gently (RAM bulkwalk + paced OAM DDM) and return its snapshot."""
     olt_id = olt["id"]
     lock = _get_olt_lock(olt_id)
     async with lock:
-        return await _poll_single_olt_locked(olt)
+        return await _poll_single_olt_locked(olt, full_ddm=full_ddm)
 
 
-async def _poll_single_olt_locked(olt: Dict[str, Any]) -> Dict[str, Any]:
+async def _poll_single_olt_locked(olt: Dict[str, Any], full_ddm: bool = False) -> Dict[str, Any]:
     settings = get_settings()
     storage = get_storage()
     olt_id = olt["id"]
     snap_path = os.path.join(settings.DATA_DIR, "snapshots", f"{olt_id}.enc.json")
     prev_snap = storage.read_json(snap_path, default={}) or {}
+    prev_onus_by_idx = {o["index"]: o for o in prev_snap.get("onus", [])}
     now_iso = datetime.now(timezone.utc).isoformat()
 
+    poll_num = _olt_poll_counts.get(olt_id, 0)
+    _olt_poll_counts[olt_id] = poll_num + 1
+    should_poll_extra_ddm = (
+        full_ddm
+        or poll_num == 0
+        or (DDM_EXTRA_EVERY_N_POLLS > 0 and poll_num % DDM_EXTRA_EVERY_N_POLLS == 0)
+    )
+
     try:
-        # 1. System Info
-        sys_res = await snmp_get(olt, list(SYSTEM_OIDS.values()))
+        # 1. System Info (retry once after 2s to avoid false DOWN on brief embedded OLT spike)
+        try:
+            sys_res = await snmp_get(olt, list(SYSTEM_OIDS.values()))
+        except SNMPError:
+            await asyncio.sleep(2.0)
+            sys_res = await snmp_get(olt, list(SYSTEM_OIDS.values()))
+
         raw_uptime = sys_res.get(SYSTEM_OIDS["sysUpTime"], "")
         sys_info = {
             "sys_descr": clean_snmp_str(sys_res.get(SYSTEM_OIDS["sysDescr"], "")),
@@ -161,55 +173,60 @@ async def _poll_single_olt_locked(olt: Dict[str, Any]) -> Dict[str, Any]:
         }
 
         # 2. Optional Health Info (only query non-empty OIDs)
-        health_info: Dict[str, Any] = {}
+        health_info: Dict[str, Any] = dict(prev_snap.get("health", {}) or {})
         active_health_oids = {k: v for k, v in OLT_HEALTH_OIDS.items() if v}
         if active_health_oids:
             try:
                 health_res = await snmp_get(olt, list(active_health_oids.values()))
-                health_info = {
-                    k: _safe_float(health_res.get(oid))
-                    for k, oid in active_health_oids.items()
-                }
+                for k, oid in active_health_oids.items():
+                    val = _safe_float(health_res.get(oid))
+                    if val is not None:
+                        health_info[k] = val
             except SNMPError:
                 pass
 
-        # 3. PON Ports & Uplink Ports (sequential & best-effort)
+        # 3. PON Ports & Uplink Ports (fast bulkwalk with fallback; keep prev on transient error)
         pon_ports: List[Dict[str, Any]] = []
         uplink_ports: List[Dict[str, Any]] = []
         try:
-            descrs = await snmp_walk(olt, PON_PORT_OIDS["port_descr"], use_bulk=USE_BULKWALK)
-            statuses = await snmp_walk(olt, PON_PORT_OIDS["port_oper_status"], use_bulk=USE_BULKWALK)
+            descrs = await snmp_walk(olt, PON_PORT_OIDS["port_descr"], use_bulk=True, max_repetitions=BULK_REPETITIONS)
+            await asyncio.sleep(INTER_WALK_DELAY)
+            statuses = await snmp_walk(olt, PON_PORT_OIDS["port_oper_status"], use_bulk=True, max_repetitions=BULK_REPETITIONS)
             for idx in sorted(descrs.keys(), key=_index_sort_key):
                 descr = clean_snmp_str(descrs[idx])
                 st_raw = str(statuses.get(idx, "")).strip().lower()
                 port_status = "Up" if st_raw in ("1", "up") else "Down"
                 low = descr.lower()
                 if "pon" in low:
-                    pon_ports.append({
-                        "index": idx,
-                        "name": descr,
-                        "status": port_status,
-                    })
+                    pon_ports.append({"index": idx, "name": descr, "status": port_status})
                 elif any(k in low for k in ("g", "eth", "sfp", "xge", "ge", "up", "fe")):
-                    uplink_ports.append({
-                        "index": idx,
-                        "name": descr,
-                        "status": port_status,
-                    })
+                    uplink_ports.append({"index": idx, "name": descr, "status": port_status})
         except SNMPError:
-            pass
+            pon_ports = prev_snap.get("pon_ports", [])
+            uplink_ports = prev_snap.get("uplink_ports", [])
 
-        # 4. ONU Table Walks - run SEQUENTIALLY per OLT so embedded OLT CPU doesn't choke
+        # 4. ONU Table Walks:
+        #    - RAM tables (MAC, Status, Name, Distance) -> fast snmpbulkwalk (-Cr10)
+        #    - Optical DDM (Rx every poll; Tx/Volt/Temp every N polls) -> gentle snmpwalk
         tables: Dict[str, Dict[str, str]] = {k: {} for k in ONU_TABLE_OIDS}
+        walk_succeeded: Set[str] = set()
         primary_indices: Set[str] = set()
+
         for key, base_oid in ONU_TABLE_OIDS.items():
             if not base_oid:
                 continue
+            if key in DDM_EXTRA_KEYS and not should_poll_extra_ddm:
+                continue
+
+            use_bulk = key in FAST_BULK_KEYS
             try:
-                res = await snmp_walk(olt, base_oid, use_bulk=USE_BULKWALK)
-                tables[key] = res
-                if key in ("onu_mac", "onu_status", "onu_name"):
-                    primary_indices.update(res.keys())
+                await asyncio.sleep(INTER_WALK_DELAY)
+                res = await snmp_walk(olt, base_oid, use_bulk=use_bulk, max_repetitions=BULK_REPETITIONS)
+                if res:
+                    tables[key] = res
+                    walk_succeeded.add(key)
+                    if key in ("onu_mac", "onu_status", "onu_name"):
+                        primary_indices.update(res.keys())
             except SNMPError as exc:
                 logger.warning("Walk '%s' (%s) failed on OLT %s: %s", key, base_oid, olt.get("name"), exc)
 
@@ -217,35 +234,70 @@ async def _poll_single_olt_locked(olt: Dict[str, Any]) -> Dict[str, Any]:
         if not primary_indices:
             for res in tables.values():
                 primary_indices.update(res.keys())
+        # If ALL walks failed transiently but OLT responded to sysName, retain previous ONUs
+        if not primary_indices and prev_onus_by_idx:
+            primary_indices.update(prev_onus_by_idx.keys())
 
         onus: List[Dict[str, Any]] = []
         for idx in sorted(primary_indices, key=_index_sort_key):
+            prev_o = prev_onus_by_idx.get(idx, {})
+
             raw_status = str(tables["onu_status"].get(idx, "")).strip().lower()
-            status_label = ONU_STATUS_MAP.get(raw_status, "Unknown" if not raw_status else raw_status.title())
-            rx_power = _safe_float(tables["onu_rx_power"].get(idx), OPTICAL_SCALE["rx_power_divisor"])
-            tx_power = _safe_float(tables["onu_tx_power"].get(idx), OPTICAL_SCALE["tx_power_divisor"])
+            if raw_status:
+                status_label = ONU_STATUS_MAP.get(raw_status, raw_status.title())
+            else:
+                status_label = prev_o.get("status", "Unknown")
+
+            raw_mac = tables["onu_mac"].get(idx, "")
+            mac_val = format_mac(raw_mac) if raw_mac else prev_o.get("mac", "")
+
             raw_name = clean_snmp_str(tables["onu_name"].get(idx, ""))
+            if raw_name:
+                name_val = raw_name
+            elif "onu_name" in walk_succeeded:
+                name_val = f"ONU-{idx}"
+            else:
+                name_val = prev_o.get("name") or f"ONU-{idx}"
+
+            dist_val = _safe_int(tables["onu_distance"].get(idx))
+            if dist_val is None and "onu_distance" not in walk_succeeded:
+                dist_val = prev_o.get("distance")
+
+            rx_power = _safe_float(tables["onu_rx_power"].get(idx), OPTICAL_SCALE["rx_power_divisor"])
+            if rx_power is None and "onu_rx_power" not in walk_succeeded:
+                rx_power = prev_o.get("rx_power")
+
+            tx_power = _safe_float(tables["onu_tx_power"].get(idx), OPTICAL_SCALE["tx_power_divisor"])
+            if tx_power is None and "onu_tx_power" not in walk_succeeded:
+                tx_power = prev_o.get("tx_power")
+
+            temp_val = _safe_float(tables["onu_temperature"].get(idx), OPTICAL_SCALE["temperature_divisor"])
+            if temp_val is None and "onu_temperature" not in walk_succeeded:
+                temp_val = prev_o.get("temperature")
+
+            volt_val = _safe_float(tables["onu_voltage"].get(idx), OPTICAL_SCALE["voltage_divisor"])
+            if volt_val is None and "onu_voltage" not in walk_succeeded:
+                volt_val = prev_o.get("voltage")
 
             onus.append({
                 "index": idx,
                 "pon_port": _parse_pon_from_index(idx),
-                "mac": format_mac(tables["onu_mac"].get(idx, "")),
-                "name": raw_name or f"ONU-{idx}",
+                "mac": mac_val,
+                "name": name_val,
                 "status": status_label,
                 "rx_power": rx_power,
                 "tx_power": tx_power,
-                "temperature": _safe_float(tables["onu_temperature"].get(idx), OPTICAL_SCALE["temperature_divisor"]),
-                "voltage": _safe_float(tables["onu_voltage"].get(idx), OPTICAL_SCALE["voltage_divisor"]),
-                "distance": _safe_int(tables["onu_distance"].get(idx)),
-                "last_down_time": tables["onu_last_down_time"].get(idx, ""),
-                "last_down_cause": tables["onu_last_down_cause"].get(idx, ""),
+                "temperature": temp_val,
+                "voltage": volt_val,
+                "distance": dist_val,
+                "last_down_time": tables["onu_last_down_time"].get(idx, "") or prev_o.get("last_down_time", ""),
+                "last_down_cause": tables["onu_last_down_cause"].get(idx, "") or prev_o.get("last_down_cause", ""),
             })
 
         # 5. Detect status changes for ring buffer history
-        prev_onus_map = {o["index"]: o["status"] for o in prev_snap.get("onus", [])}
         history: List[Dict[str, Any]] = prev_snap.get("history", [])
         for onu in onus:
-            old_st = prev_onus_map.get(onu["index"])
+            old_st = prev_onus_by_idx.get(onu["index"], {}).get("status")
             if old_st and old_st != onu["status"]:
                 history.append({
                     "timestamp": now_iso,

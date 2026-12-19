@@ -450,7 +450,7 @@ async def api_poll_olt_now(olt_id: str, user: str = Depends(require_user)):
     target = next((o for o in olts if o["id"] == olt_id), None)
     if not target:
         raise HTTPException(status_code=404, detail="OLT not found")
-    snap = await poll_single_olt(target)
+    snap = await poll_single_olt(target, full_ddm=True)
     return {"snapshot": snap}
 
 
