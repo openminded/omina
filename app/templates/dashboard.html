@@ -58,13 +58,25 @@
       </div>
 
       <div class="flex items-center gap-2">
+        <button @click="forceSyncAll()" :disabled="syncingAll" title="Paksa sinkronisasi SNMP ke semua OLT aktif sekarang"
+          class="px-3 py-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-semibold shadow-sm shadow-blue-600/20 disabled:opacity-60 flex items-center gap-1.5 transition">
+          <svg x-show="syncingAll" class="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+          </svg>
+          <span x-text="syncingAll ? 'Syncing...' : '⚡ Force Sync'"></span>
+        </button>
+        <button @click="openSettings()" title="Pengaturan Global Sinkronisasi, Kapasitas & Redaman"
+          class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs font-medium transition">
+          ⚙ <span class="hidden sm:inline" x-text="'Sync ' + formatInterval(appSettings.global_poll_interval)"></span>
+        </button>
         <button @click="toggleTheme()" title="Ganti Tema"
           class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs font-medium transition">
           <span x-text="dark ? '☀️ Light' : '🌙 Dark'"></span>
         </button>
-        <button @click="loadAll()"
+        <button @click="loadAll()" title="Muat ulang tampilan dashboard"
           class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium transition">
-          ↻ Refresh
+          ↻
         </button>
         <form method="post" action="/logout">
           <button type="submit"
@@ -77,6 +89,13 @@
   </header>
 
   <main class="max-w-7xl mx-auto px-4 sm:px-6 py-7 space-y-7">
+
+    <!-- Force Sync Notification Toast -->
+    <div x-show="syncToast" x-cloak
+      class="px-4 py-2.5 rounded-xl bg-blue-50 dark:bg-blue-500/15 border border-blue-200/80 dark:border-blue-500/25 text-blue-700 dark:text-blue-300 text-xs font-semibold flex items-center justify-between">
+      <span x-text="syncToast"></span>
+      <button @click="syncToast = ''" class="text-blue-400 hover:text-blue-600 ml-3">&times;</button>
+    </div>
 
     <!-- KPI Summary Cards -->
     <section class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
@@ -156,7 +175,7 @@
         <p class="text-3xl font-extrabold mt-2 tracking-tight"
           :class="(summary.congested_pon_count || 0) > 0 ? 'text-orange-600 dark:text-orange-400' : 'text-emerald-600 dark:text-emerald-400'"
           x-text="summary.congested_pon_count || 0"></p>
-        <p class="text-xs text-slate-400 mt-2">Batas 60 (4P) / 80 (2P)</p>
+        <p class="text-xs text-slate-400 mt-2" x-text="'Batas ' + appSettings.default_max_4pon + ' (4P) / ' + appSettings.default_max_2pon + ' (2P)'"></p>
       </div>
     </section>
 
@@ -440,7 +459,7 @@
                             ? ('⚠ ' + olt.overload_pon_count + ' PON mendekati/melebihi batas kapasitas — rawan latensi tinggi')
                             : (olt.congested_pon_count > 0
                               ? ('⚠ ' + olt.congested_pon_count + ' PON padat (≥80% kapasitas)')
-                              : ('SNMP & kapasitas normal • Interval ' + olt.poll_interval + 's')))"></span>
+                              : ('SNMP & kapasitas normal • Sync ' + formatInterval(olt.effective_poll_interval || olt.poll_interval))))"></span>
                     </div>
                     <span class="font-mono text-[10px] font-bold shrink-0 px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-900/60"
                       x-text="olt.olt_load_pct + '%'"></span>
@@ -669,9 +688,32 @@
             <option :value="16">16 PON (Default 60/PON)</option>
           </select>
         </div>
-        <div class="sm:col-span-2">
-          <label class="block mb-1 font-semibold text-slate-700 dark:text-slate-300">Batas Maks ONU per PON <span class="font-normal text-slate-400">(0 = Auto: 2-PON 80, 4-PON+ 60)</span></label>
-          <input type="number" x-model.number="form.max_onu_per_pon" min="0" max="256" placeholder="0 (Auto)" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 focus:border-blue-500 focus:outline-none font-mono" />
+        <div class="sm:col-span-2 p-3 rounded-xl bg-slate-50/90 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <label class="font-semibold text-slate-700 dark:text-slate-300">
+              Batas Maks ONU per PON <span class="font-normal text-slate-400">(1 angka untuk semua PON)</span>
+            </label>
+            <span class="px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 font-mono text-[10px] font-bold"
+              x-text="'Aktif: ' + effectiveModalCap() + ' / PON'"></span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <input type="number" x-model="form.max_onu_per_pon_input" min="1" max="256"
+              :placeholder="'Ikut Default (' + modalDefaultCap() + '/PON)'"
+              class="flex-1 min-w-[140px] px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:border-blue-500 focus:outline-none font-mono" />
+            <div class="flex items-center gap-1">
+              <button type="button" @click="form.max_onu_per_pon_input = ''"
+                :class="!form.max_onu_per_pon_input ? 'bg-blue-600 text-white' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'"
+                class="px-2 py-1 rounded-lg text-[10px] font-semibold transition">Default</button>
+              <template x-for="preset in [50, 60, 64, 80]" :key="preset">
+                <button type="button" @click="form.max_onu_per_pon_input = preset"
+                  :class="Number(form.max_onu_per_pon_input) === preset ? 'bg-blue-600 text-white' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'"
+                  class="px-2 py-1 rounded-lg text-[10px] font-mono font-semibold transition" x-text="preset"></button>
+              </template>
+            </div>
+          </div>
+          <p class="text-[10px] text-slate-400">
+            Kosongkan untuk mengikuti default global (4-PON+: <span class="font-mono" x-text="appSettings.default_max_4pon"></span>, 2-PON: <span class="font-mono" x-text="appSettings.default_max_2pon"></span>). 1 angka ini otomatis berlaku seragam ke semua port PON di OLT ini.
+          </p>
         </div>
         <div>
           <label class="block mb-1 font-semibold text-slate-700 dark:text-slate-300">IP / Host</label>
@@ -762,6 +804,72 @@
     </div>
   </div>
 
+  <!-- Global Sync, Capacity & Optical Settings Modal -->
+  <div x-show="settingsOpen" x-cloak class="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div @click.away="settingsOpen = false" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+      <div class="flex items-center justify-between">
+        <div>
+          <h3 class="text-base font-bold text-slate-900 dark:text-white">Pengaturan Global Aplikasi</h3>
+          <p class="text-[11px] text-slate-400">Waktu sinkronisasi otomatis, batas kapasitas PON & redaman optik</p>
+        </div>
+        <button @click="settingsOpen = false" class="text-slate-400 hover:text-slate-600 text-lg leading-none">&times;</button>
+      </div>
+
+      <!-- Global Sync Interval Box -->
+      <div class="p-3.5 rounded-xl bg-blue-50/60 dark:bg-blue-500/10 border border-blue-100 dark:border-blue-500/20 space-y-2.5 text-xs">
+        <div class="flex items-center justify-between">
+          <label class="font-bold text-slate-800 dark:text-slate-200">Waktu Sinkronisasi Global (detik)</label>
+          <span class="font-mono text-[11px] font-bold text-blue-600 dark:text-blue-400" x-text="formatInterval(settingsForm.global_poll_interval)"></span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <input type="number" x-model.number="settingsForm.global_poll_interval" min="15" max="86400"
+            class="flex-1 min-w-[110px] px-3 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 font-mono focus:border-blue-500 focus:outline-none" />
+          <div class="flex items-center gap-1">
+            <template x-for="p in [{v:60,l:'1m'},{v:180,l:'3m'},{v:300,l:'5m'},{v:600,l:'10m'}]" :key="p.v">
+              <button type="button" @click="settingsForm.global_poll_interval = p.v"
+                :class="Number(settingsForm.global_poll_interval) === p.v ? 'bg-blue-600 text-white' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'"
+                class="px-2 py-1 rounded-lg text-[10px] font-mono font-semibold transition" x-text="p.l"></button>
+            </template>
+          </div>
+        </div>
+        <label class="flex items-center gap-2 pt-0.5 cursor-pointer">
+          <input type="checkbox" x-model="settingsForm.use_global_poll_interval" class="rounded text-blue-600 focus:ring-blue-500" />
+          <span class="text-[11px] text-slate-600 dark:text-slate-300">Terapkan ke semua OLT secara global</span>
+        </label>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <div>
+          <label class="block mb-1 font-semibold text-slate-700 dark:text-slate-300">Default OLT 4-PON+ (ONU/PON)</label>
+          <input type="number" x-model.number="settingsForm.default_max_4pon" min="1" max="256"
+            class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 font-mono focus:border-blue-500 focus:outline-none" />
+          <p class="text-[10px] text-slate-400 mt-1">Rekomendasi: 60 / PON</p>
+        </div>
+        <div>
+          <label class="block mb-1 font-semibold text-slate-700 dark:text-slate-300">Default OLT 2-PON (ONU/PON)</label>
+          <input type="number" x-model.number="settingsForm.default_max_2pon" min="1" max="256"
+            class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 font-mono focus:border-blue-500 focus:outline-none" />
+          <p class="text-[10px] text-slate-400 mt-1">Rekomendasi: 80 / PON</p>
+        </div>
+        <div>
+          <label class="block mb-1 font-semibold text-slate-700 dark:text-slate-300">Rx Warning (dBm)</label>
+          <input type="number" step="0.5" x-model.number="settingsForm.rx_warn"
+            class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 font-mono focus:border-blue-500 focus:outline-none" />
+        </div>
+        <div>
+          <label class="block mb-1 font-semibold text-slate-700 dark:text-slate-300">Rx Kritis (dBm)</label>
+          <input type="number" step="0.5" x-model.number="settingsForm.rx_crit"
+            class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 font-mono focus:border-blue-500 focus:outline-none" />
+        </div>
+      </div>
+
+      <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+        <button @click="settingsOpen = false" class="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium">Batal</button>
+        <button @click="saveSettings()" class="px-4 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-semibold shadow-sm">Simpan Pengaturan</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     let _statusChart = null;
     let _rxChart = null;
@@ -781,6 +889,11 @@
           status_breakdown: {}, rx_distribution: {}, per_olt_stats: [], onus: []
         },
         filters: { search: '', region: '', olt_id: '', pon: '', status: '', rx_filter: '' },
+        appSettings: { global_poll_interval: 180, use_global_poll_interval: true, default_max_2pon: 80, default_max_4pon: 60, rx_warn: {{ rx_warn }}, rx_crit: {{ rx_crit }} },
+        settingsOpen: false,
+        settingsForm: { global_poll_interval: 180, use_global_poll_interval: true, default_max_2pon: 80, default_max_4pon: 60, rx_warn: {{ rx_warn }}, rx_crit: {{ rx_crit }} },
+        syncingAll: false,
+        syncToast: '',
         modalOpen: false,
         testResult: null,
         form: {},
@@ -801,6 +914,9 @@
           if (oRes.status === 401 || sRes.status === 401) { window.location.href = '/login'; return; }
           this.olts = (await oRes.json()).olts || [];
           this.summary = await sRes.json();
+          if (this.summary.app_settings) {
+            this.appSettings = this.summary.app_settings;
+          }
           this.$nextTick(() => this.renderCharts());
         },
 
@@ -957,6 +1073,60 @@
           }
         },
 
+        openSettings() {
+          this.settingsForm = JSON.parse(JSON.stringify(this.appSettings));
+          this.settingsOpen = true;
+        },
+
+        async saveSettings() {
+          const res = await fetch('/api/settings', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(this.settingsForm)
+          });
+          if (res.ok) {
+            this.appSettings = (await res.json()).settings;
+            this.settingsOpen = false;
+            this.syncToast = '✓ Pengaturan global disimpan (Sync setiap ' + this.formatInterval(this.appSettings.global_poll_interval) + ').';
+            setTimeout(() => { this.syncToast = ''; }, 5000);
+            await this.loadAll();
+          }
+        },
+
+        async forceSyncAll() {
+          if (this.syncingAll) return;
+          this.syncingAll = true;
+          this.syncToast = '⚡ Menjalankan Force Sync ke semua OLT aktif...';
+          try {
+            const res = await fetch('/api/olts/sync-all', { method: 'POST' });
+            if (res.status === 401) { window.location.href = '/login'; return; }
+            const data = await res.json();
+            await this.loadAll();
+            this.syncToast = `✓ Force Sync selesai: ${data.up}/${data.synced} OLT Up` + (data.down > 0 ? ` (${data.down} Down)` : '');
+            setTimeout(() => { this.syncToast = ''; }, 6000);
+          } catch (e) {
+            this.syncToast = 'Gagal menjalankan Force Sync.';
+          } finally {
+            this.syncingAll = false;
+          }
+        },
+
+        formatInterval(sec) {
+          const s = Number(sec || 180);
+          if (s >= 60 && s % 60 === 0) return (s / 60) + 'm';
+          return s + 's';
+        },
+
+        modalDefaultCap() {
+          const pc = Number(this.form.pon_count || this.form.detected_pon_count || 4);
+          return pc <= 2 ? this.appSettings.default_max_2pon : this.appSettings.default_max_4pon;
+        },
+
+        effectiveModalCap() {
+          const custom = parseInt(this.form.max_onu_per_pon_input, 10);
+          return (custom && custom > 0) ? custom : this.modalDefaultCap();
+        },
+
         openModal(olt = null) {
           this.testResult = null;
           this.form = olt ? JSON.parse(JSON.stringify(olt)) : {
@@ -966,15 +1136,17 @@
             v3_auth_password: '', v3_priv_protocol: 'DES', v3_priv_password: '',
             poll_interval: 180, active: true
           };
-          if (this.form.max_onu_per_pon === undefined) this.form.max_onu_per_pon = 0;
+          const existingCap = Number(this.form.max_onu_per_pon || 0);
+          this.form.max_onu_per_pon_input = existingCap > 0 ? existingCap : '';
           if (!this.form.region) this.form.region = 'Umum';
           this.modalOpen = true;
         },
 
         async testConnection() {
           this.testResult = null;
+          const payload = { ...this.form, max_onu_per_pon: parseInt(this.form.max_onu_per_pon_input, 10) || 0 };
           const res = await fetch('/api/olts/test', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.form)
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
           });
           this.testResult = await res.json();
         },
@@ -982,8 +1154,13 @@
         async saveOlt() {
           const url = this.form.id ? `/api/olts/${this.form.id}` : '/api/olts';
           const method = this.form.id ? 'PUT' : 'POST';
+          const payload = {
+            ...this.form,
+            max_onu_per_pon: parseInt(this.form.max_onu_per_pon_input, 10) || 0,
+            pon_max_overrides: {}
+          };
           const res = await fetch(url, {
-            method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.form)
+            method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
           });
           if (res.ok) { this.modalOpen = false; await this.loadAll(); }
         },
@@ -1010,8 +1187,8 @@
             if (this.filters.olt_id && o.olt_id !== this.filters.olt_id) return false;
             if (this.filters.pon && o.pon_port !== this.filters.pon) return false;
             if (this.filters.status && o.status !== this.filters.status) return false;
-            if (this.filters.rx_filter === 'poor' && (o.rx_power === null || o.rx_power >= {{ rx_warn }})) return false;
-            if (this.filters.rx_filter === 'critical' && (o.rx_power === null || o.rx_power >= {{ rx_crit }})) return false;
+            if (this.filters.rx_filter === 'poor' && (o.rx_power === null || o.rx_power >= this.appSettings.rx_warn)) return false;
+            if (this.filters.rx_filter === 'critical' && (o.rx_power === null || o.rx_power >= this.appSettings.rx_crit)) return false;
             if (q && !(o.mac || '').toLowerCase().includes(q) && !(o.name || '').toLowerCase().includes(q)) return false;
             return true;
           });
@@ -1019,8 +1196,8 @@
 
         rxBadge(rx) {
           if (rx === null || rx === undefined) return 'bg-slate-100 dark:bg-slate-800 text-slate-400';
-          if (rx < {{ rx_crit }}) return 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-400';
-          if (rx < {{ rx_warn }}) return 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400';
+          if (rx < this.appSettings.rx_crit) return 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-400';
+          if (rx < this.appSettings.rx_warn) return 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400';
           return 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
         },
 

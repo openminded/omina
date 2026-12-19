@@ -385,14 +385,19 @@ class PollerWorker:
         while not self._stop_event.is_set():
             try:
                 olts_path = os.path.join(settings.DATA_DIR, "olts.enc.json")
+                cfg_path = os.path.join(settings.DATA_DIR, "app_settings.enc.json")
                 olts: List[Dict[str, Any]] = storage.read_json(olts_path, default=[]) or []
+                app_cfg: Dict[str, Any] = storage.read_json(cfg_path, default={}) or {}
+                global_interval = max(int(app_cfg.get("global_poll_interval") or settings.DEFAULT_POLL_INTERVAL or 180), 15)
+                use_global = bool(app_cfg.get("use_global_poll_interval", True))
                 now = time.monotonic()
 
                 for olt in olts:
                     olt_id = olt["id"]
                     if not olt.get("active", True) or olt_id in self._in_progress:
                         continue
-                    interval = int(olt.get("poll_interval", settings.DEFAULT_POLL_INTERVAL))
+                    olt_interval = int(olt.get("poll_interval") or 0)
+                    interval = global_interval if (use_global or olt_interval <= 0) else olt_interval
                     last_ts = self._last_poll_ts.get(olt_id, 0.0)
                     if now - last_ts >= interval:
                         self._last_poll_ts[olt_id] = now
@@ -405,6 +410,27 @@ class PollerWorker:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=5.0)
             except asyncio.TimeoutError:
                 pass
+
+    async def force_sync_all(self, olts: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Immediately poll all active OLTs concurrently (with per-OLT lock) and reset timers."""
+        settings = get_settings()
+        sem = asyncio.Semaphore(settings.MAX_CONCURRENT_POLLS)
+        active_olts = [o for o in olts if o.get("active", True)]
+
+        async def _run_one(olt: Dict[str, Any]) -> Dict[str, Any]:
+            olt_id = olt["id"]
+            self._in_progress.add(olt_id)
+            try:
+                async with sem:
+                    return await poll_single_olt(olt, full_ddm=True)
+            finally:
+                self._last_poll_ts[olt_id] = time.monotonic()
+                self._in_progress.discard(olt_id)
+
+        snaps = await asyncio.gather(*[_run_one(o) for o in active_olts], return_exceptions=True)
+        up = sum(1 for s in snaps if isinstance(s, dict) and s.get("status") == "up")
+        down = len(active_olts) - up
+        return {"synced": len(active_olts), "up": up, "down": down}
 
 
 poller_worker = PollerWorker()

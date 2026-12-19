@@ -51,7 +51,8 @@ class OLTPayload(BaseModel):
     vendor: str = Field(default="HiOSO", max_length=50)
     model: str = Field(default="", max_length=60)
     pon_count: int = Field(default=0, ge=0, le=32)  # 0 = auto-detect
-    max_onu_per_pon: int = Field(default=0, ge=0, le=256)  # 0 = auto (2-PON: 80, 4-PON+: 60)
+    max_onu_per_pon: int = Field(default=0, ge=0, le=256)  # 0 = ikut default global (2-PON: 80, 4-PON+: 60)
+    pon_max_overrides: Dict[str, int] = Field(default_factory=dict)  # opsional per PON: {"PON-1": 50}
     host: str = Field(..., min_length=1, max_length=255)
     port: int = Field(default=161, ge=1, le=65535)
     snmp_version: str = Field(default="2c")
@@ -66,15 +67,47 @@ class OLTPayload(BaseModel):
     active: bool = Field(default=True)
 
 
+class AppSettingsPayload(BaseModel):
+    global_poll_interval: int = Field(default=180, ge=15, le=86400)
+    use_global_poll_interval: bool = Field(default=True)
+    default_max_2pon: int = Field(default=80, ge=1, le=256)
+    default_max_4pon: int = Field(default=60, ge=1, le=256)
+    rx_warn: float = Field(default=-25.0, ge=-45.0, le=0.0)
+    rx_crit: float = Field(default=-27.0, ge=-45.0, le=0.0)
+
+
+def _app_settings_file() -> str:
+    return os.path.join(get_settings().DATA_DIR, "app_settings.enc.json")
+
+
+def _load_app_settings() -> Dict[str, Any]:
+    env_cfg = get_settings()
+    defaults = {
+        "global_poll_interval": max(int(env_cfg.DEFAULT_POLL_INTERVAL or 180), 15),
+        "use_global_poll_interval": True,
+        "default_max_2pon": 80,
+        "default_max_4pon": 60,
+        "rx_warn": env_cfg.RX_POWER_WARNING,
+        "rx_crit": env_cfg.RX_POWER_CRITICAL,
+    }
+    saved = get_storage().read_json(_app_settings_file(), default={}) or {}
+    return {**defaults, **saved}
+
+
+def _save_app_settings(data: Dict[str, Any]) -> None:
+    get_storage().write_json(_app_settings_file(), data)
+
+
 def _brand_context() -> Dict[str, Any]:
     settings = get_settings()
+    app_cfg = _load_app_settings()
     # Migrate legacy default APP_NAME from old .env files cleanly to Omina
     app_name = "Omina" if settings.APP_NAME.strip() in ("", "HiOSO OLT Monitor") else settings.APP_NAME
     return {
         "app_name": app_name,
         "app_subtitle": settings.APP_SUBTITLE or "OLT Monitoring Administration",
-        "rx_warn": settings.RX_POWER_WARNING,
-        "rx_crit": settings.RX_POWER_CRITICAL,
+        "rx_warn": app_cfg["rx_warn"],
+        "rx_crit": app_cfg["rx_crit"],
     }
 
 
@@ -101,6 +134,7 @@ def _mask_olt(olt: Dict[str, Any]) -> Dict[str, Any]:
     masked.setdefault("model", "")
     masked.setdefault("pon_count", 0)
     masked.setdefault("max_onu_per_pon", 0)
+    masked.setdefault("pon_max_overrides", {})
     if masked.get("community"):
         masked["community"] = "••••••"
     if masked.get("v3_auth_password"):
@@ -110,11 +144,12 @@ def _mask_olt(olt: Dict[str, Any]) -> Dict[str, Any]:
     return masked
 
 
-def _resolve_max_onu_per_pon(pon_count: int, custom_max: int = 0) -> int:
-    """Default optimal capacity per PON to keep latency low: 80/PON for 2-PON, 60/PON for 4-PON+."""
+def _resolve_max_onu_per_pon(pon_count: int, custom_max: int = 0, app_cfg: Optional[Dict[str, Any]] = None) -> int:
+    """Default optimal capacity per PON to keep latency low: 80/PON for 2-PON, 60/PON for 4-PON+ (editable)."""
     if custom_max and custom_max > 0:
         return custom_max
-    return 80 if pon_count <= 2 else 60
+    cfg = app_cfg or _load_app_settings()
+    return int(cfg.get("default_max_2pon", 80)) if pon_count <= 2 else int(cfg.get("default_max_4pon", 60))
 
 
 def _detect_model_and_pons(olt: Dict[str, Any], snap: Dict[str, Any]) -> Dict[str, Any]:
@@ -179,6 +214,7 @@ def _build_pon_summary(
     rx_warn: float,
     rx_crit: float,
     max_per_pon: int = 60,
+    pon_overrides: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, Any]]:
     port_status_map: Dict[int, str] = {}
     port_name_map: Dict[int, str] = {}
@@ -189,9 +225,12 @@ def _build_pon_summary(
         port_name_map[pnum] = p.get("name", f"PON-{pnum}")
 
     summary = []
-    cap = max(max_per_pon, 1)
+    overrides = pon_overrides or {}
+    base_cap = max(max_per_pon, 1)
     for i in range(1, max(pon_count, 1) + 1):
         label = f"PON-{i}"
+        ov = overrides.get(label)
+        cap = int(ov) if (ov and int(ov) > 0) else base_cap
         p_onus = [o for o in onus if o.get("pon_port") == label]
         total = len(p_onus)
         online = sum(1 for o in p_onus if o.get("status") == "Online")
@@ -306,9 +345,23 @@ async def olt_detail_page(request: Request, olt_id: str):
 # ---------------------------------------------------------------------------
 # API Routes
 # ---------------------------------------------------------------------------
+@app.get("/api/settings")
+async def api_get_settings(user: str = Depends(require_user)):
+    return {"settings": _load_app_settings()}
+
+
+@app.put("/api/settings")
+async def api_update_settings(payload: AppSettingsPayload, user: str = Depends(require_user)):
+    data = payload.model_dump()
+    _save_app_settings(data)
+    return {"settings": data}
+
+
 @app.get("/api/summary")
 async def api_summary(user: str = Depends(require_user)):
-    settings = get_settings()
+    app_cfg = _load_app_settings()
+    rx_warn = float(app_cfg["rx_warn"])
+    rx_crit = float(app_cfg["rx_crit"])
     storage = get_storage()
     olts = _load_olts()
 
@@ -341,14 +394,15 @@ async def api_summary(user: str = Depends(require_user)):
         olt_poor = 0
 
         detected = _detect_model_and_pons(olt, snap)
-        max_per_pon = _resolve_max_onu_per_pon(detected["pon_count"], int(olt.get("max_onu_per_pon") or 0))
+        max_per_pon = _resolve_max_onu_per_pon(detected["pon_count"], int(olt.get("max_onu_per_pon") or 0), app_cfg)
         pon_sum = _build_pon_summary(
             detected["pon_count"],
             snap.get("pon_ports", []) or [],
             olt_onus,
-            settings.RX_POWER_WARNING,
-            settings.RX_POWER_CRITICAL,
+            rx_warn,
+            rx_crit,
             max_per_pon=max_per_pon,
+            pon_overrides=olt.get("pon_max_overrides") or {},
         )
         for ps in pon_sum:
             if ps["cap_status"] == "overload":
@@ -378,7 +432,7 @@ async def api_summary(user: str = Depends(require_user)):
             all_onus.append(enriched)
 
             rx = onu.get("rx_power")
-            if rx is not None and rx < settings.RX_POWER_WARNING:
+            if rx is not None and rx < rx_warn:
                 olt_poor += 1
                 poor_rx_onus.append(enriched)
 
@@ -393,7 +447,7 @@ async def api_summary(user: str = Depends(require_user)):
         })
 
     poor_rx_onus.sort(key=lambda x: x.get("rx_power") or 0)
-    rx_distribution = _compute_rx_distribution(all_onus, settings.RX_POWER_WARNING, settings.RX_POWER_CRITICAL)
+    rx_distribution = _compute_rx_distribution(all_onus, rx_warn, rx_crit)
 
     return {
         "total_olts": total_olts,
@@ -407,6 +461,7 @@ async def api_summary(user: str = Depends(require_user)):
         "congested_pon_count": congested_pon_count,
         "overload_pon_count": overload_pon_count,
         "regions": sorted(regions_set),
+        "app_settings": app_cfg,
         "status_breakdown": status_breakdown,
         "rx_distribution": rx_distribution,
         "per_olt_stats": per_olt_stats,
@@ -416,7 +471,9 @@ async def api_summary(user: str = Depends(require_user)):
 
 @app.get("/api/olts")
 async def api_list_olts(user: str = Depends(require_user)):
-    settings = get_settings()
+    app_cfg = _load_app_settings()
+    rx_warn = float(app_cfg["rx_warn"])
+    rx_crit = float(app_cfg["rx_crit"])
     storage = get_storage()
     olts = _load_olts()
     result = []
@@ -429,24 +486,29 @@ async def api_list_olts(user: str = Depends(require_user)):
         online_cnt = sum(1 for o in onus if o.get("status") == "Online")
         poor_cnt = sum(
             1 for o in onus
-            if o.get("rx_power") is not None and o["rx_power"] < settings.RX_POWER_WARNING
+            if o.get("rx_power") is not None and o["rx_power"] < rx_warn
         )
         detected = _detect_model_and_pons(olt, snap)
-        max_per_pon = _resolve_max_onu_per_pon(detected["pon_count"], int(olt.get("max_onu_per_pon") or 0))
+        max_per_pon = _resolve_max_onu_per_pon(detected["pon_count"], int(olt.get("max_onu_per_pon") or 0), app_cfg)
         pon_summary = _build_pon_summary(
             detected["pon_count"],
             pon_ports,
             onus,
-            settings.RX_POWER_WARNING,
-            settings.RX_POWER_CRITICAL,
+            rx_warn,
+            rx_crit,
             max_per_pon=max_per_pon,
+            pon_overrides=olt.get("pon_max_overrides") or {},
         )
-        olt_capacity_total = detected["pon_count"] * max_per_pon
+        olt_capacity_total = sum(p["max_cap"] for p in pon_summary)
         olt_load_pct = round((len(onus) / max(olt_capacity_total, 1)) * 100, 1)
         congested_pons = sum(1 for p in pon_summary if p["cap_status"] in ("warning", "overload"))
         overload_pons = sum(1 for p in pon_summary if p["cap_status"] == "overload")
 
         item = _mask_olt(olt)
+        use_global = bool(app_cfg.get("use_global_poll_interval", True))
+        global_int = int(app_cfg.get("global_poll_interval", 180))
+        olt_int = int(olt.get("poll_interval") or 0)
+        item["effective_poll_interval"] = global_int if (use_global or olt_int <= 0) else olt_int
         item["detected_model"] = detected["model"]
         item["detected_pon_count"] = detected["pon_count"]
         item["effective_max_per_pon"] = max_per_pon
@@ -520,6 +582,13 @@ async def api_test_olt(payload: OLTPayload, user: str = Depends(require_user)):
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
+@app.post("/api/olts/sync-all")
+async def api_force_sync_all(user: str = Depends(require_user)):
+    olts = _load_olts()
+    result = await poller_worker.force_sync_all(olts)
+    return result
+
+
 @app.post("/api/olts/{olt_id}/poll")
 async def api_poll_olt_now(olt_id: str, user: str = Depends(require_user)):
     olts = _load_olts()
@@ -532,7 +601,9 @@ async def api_poll_olt_now(olt_id: str, user: str = Depends(require_user)):
 
 @app.get("/api/olts/{olt_id}/detail")
 async def api_olt_detail(olt_id: str, user: str = Depends(require_user)):
-    settings = get_settings()
+    app_cfg = _load_app_settings()
+    rx_warn = float(app_cfg["rx_warn"])
+    rx_crit = float(app_cfg["rx_crit"])
     olts = _load_olts()
     target = next((o for o in olts if o["id"] == olt_id), None)
     if not target:
@@ -547,23 +618,25 @@ async def api_olt_detail(olt_id: str, user: str = Depends(require_user)):
     onus = snap.get("onus", []) or []
     pon_ports = snap.get("pon_ports", []) or []
     detected = _detect_model_and_pons(target, snap)
-    max_per_pon = _resolve_max_onu_per_pon(detected["pon_count"], int(target.get("max_onu_per_pon") or 0))
+    max_per_pon = _resolve_max_onu_per_pon(detected["pon_count"], int(target.get("max_onu_per_pon") or 0), app_cfg)
     pon_summary = _build_pon_summary(
         detected["pon_count"],
         pon_ports,
         onus,
-        settings.RX_POWER_WARNING,
-        settings.RX_POWER_CRITICAL,
+        rx_warn,
+        rx_crit,
         max_per_pon=max_per_pon,
+        pon_overrides=target.get("pon_max_overrides") or {},
     )
-    rx_distribution = _compute_rx_distribution(onus, settings.RX_POWER_WARNING, settings.RX_POWER_CRITICAL)
+    rx_distribution = _compute_rx_distribution(onus, rx_warn, rx_crit)
+    olt_capacity_total = sum(p["max_cap"] for p in pon_summary)
 
     masked_olt = _mask_olt(target)
     masked_olt["detected_model"] = detected["model"]
     masked_olt["detected_pon_count"] = detected["pon_count"]
     masked_olt["effective_max_per_pon"] = max_per_pon
-    masked_olt["olt_capacity_total"] = detected["pon_count"] * max_per_pon
-    masked_olt["olt_load_pct"] = round((len(onus) / max(detected["pon_count"] * max_per_pon, 1)) * 100, 1)
+    masked_olt["olt_capacity_total"] = olt_capacity_total
+    masked_olt["olt_load_pct"] = round((len(onus) / max(olt_capacity_total, 1)) * 100, 1)
 
     return {
         "olt": masked_olt,

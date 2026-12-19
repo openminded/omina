@@ -47,16 +47,17 @@ Seluruh konfigurasi OLT, kredensial SNMP, snapshot data ONU, dan riwayat status 
 
 ### 4. Penanda Kapasitas Maksimal PON (Anti-Latensi Tinggi)
 - Membantu NOC menjaga latensi tetap rendah dengan batas kapasitas default otomatis per model OLT:
-  - **OLT 4-PON (atau 8/16-PON)**: maksimal **`60 ONU / PON`** (240 ONU per OLT 4-PON).
-  - **OLT 2-PON**: maksimal **`80 ONU / PON`** (160 ONU per OLT 2-PON).
-  - Dapat diubah secara kustom per OLT melalui menu **Edit OLT**.
+  - **OLT 4-PON (atau 8/16-PON)**: default **`60 ONU / PON`** (240 ONU untuk 4-PON).
+  - **OLT 2-PON**: default **`80 ONU / PON`** (160 ONU untuk 2-PON).
+  - Nilai default global dapat diubah kapan saja lewat tombol **`⚙ Pengaturan`** di header dashboard, dan setiap OLT juga dapat diset **1 angka batas maksimal** khusus yang berlaku seragam untuk semua port PON pada OLT tersebut.
 - Dilengkapi **progress bar kapasitas** di setiap port PON:
   - **Hijau (`< 80%`)**: Aman / latensi rendah.
   - **Kuning (`80% – 94%`)**: Padat, perlu pemantauan.
   - **Merah berkedip (`≥ 95%` / penuh)**: Rawan latensi tinggi — muncul peringatan di kartu OLT dan KPI global.
 - Grafik **Distribusi ONU per PON Port** di halaman Detail OLT dilengkapi garis putus-putus batas maksimal (`60` / `80`).
 
-### 5. Async SNMP Collector & Optimasi CPU OLT Embedded
+### 5. Async SNMP Collector, Global Sync & Optimasi CPU OLT Embedded
+- **Pengaturan Waktu Sinkronisasi Global (`⚙ Pengaturan`)**: Atur jadwal polling otomatis sekali untuk seluruh OLT (dengan preset cepat `1m` / `3m` / `5m` / `10m` atau detik kustom), lengkap dengan tombol **`⚡ Force Sync`** di header untuk memaksa sinkronisasi instan ke seluruh OLT aktif kapan saja.
 - Mendukung **SNMPv2c** dan **SNMPv3** (`MD5`/`SHA`, `DES`/`AES`, `noAuthNoPriv`/`authNoPriv`/`authPriv`).
 - Polling paralel antar-OLT (timeout 1 OLT tidak mengganggu OLT lain), namun **terjadwal berurutan (*sequential*)** pada 1 OLT dengan lock anti-overlap agar CPU kecil OLT HiOSO tetap stabil.
 - **Smart Split Polling**:
