@@ -114,13 +114,15 @@ def _detect_model_and_pons(olt: Dict[str, Any], snap: Dict[str, Any]) -> Dict[st
 
     # Detect model name
     model = (olt.get("model") or "").strip()
-    if not model and sys_descr:
+    if not model and sys_descr and sys_descr.lower() not in ("unknown", "none", "n/a", "-"):
         m = re.search(r"(HA\d{4}[A-Z0-9]*|730[248]|FD\d{4}[A-Z0-9]*|V\d{4}[A-Z0-9]*|C\d{3,4})", sys_descr, re.I)
         if m:
             tok = m.group(1).upper()
             model = f"HA{tok}" if tok.isdigit() else tok
         else:
-            model = sys_descr.split()[0][:24]
+            first_tok = sys_descr.split()[0][:24]
+            if first_tok.lower() not in ("unknown", "none"):
+                model = first_tok
 
     # Detect PON port count
     pon_count = int(olt.get("pon_count") or 0)
@@ -149,7 +151,14 @@ def _detect_model_and_pons(olt: Dict[str, Any], snap: Dict[str, Any]) -> Dict[st
             else:
                 pon_count = 16
 
-    return {"model": model or "EPON OLT", "pon_count": pon_count}
+    if not model:
+        vendor_low = (olt.get("vendor") or "HiOSO").lower()
+        if "hioso" in vendor_low and pon_count in (2, 4, 8):
+            model = f"HA730{pon_count}"
+        else:
+            model = f"{pon_count}-PON OLT"
+
+    return {"model": model, "pon_count": pon_count}
 
 
 def _build_pon_summary(

@@ -665,16 +665,19 @@
         displayUplinks(olt) {
           const ups = olt.uplink_ports || [];
           if (ups.length > 0) {
-            return ups.slice(0, 4).map((u, idx) => ({
-              name: u.name,
-              short: (u.name || ('G' + (idx + 1))).replace(/GigabitEthernet|Ethernet/i, 'G').slice(0, 4),
-              status: u.status
-            }));
+            return ups.slice(0, 4).map((u, idx) => {
+              const raw = (u.name || '').trim();
+              const numMatch = raw.match(/(\d+)$/);
+              const short = /^g\d+$/i.test(raw)
+                ? raw.toUpperCase()
+                : (/sfp/i.test(raw) ? ('SFP' + (numMatch ? numMatch[1] : idx + 1)) : ('GE' + (idx + 1)));
+              return { name: raw || ('GE' + (idx + 1)), short, status: u.status };
+            });
           }
           const count = (olt.detected_pon_count || 4) <= 2 ? 2 : 4;
           return Array.from({ length: count }, (_, i) => ({
             name: 'GE ' + (i + 1),
-            short: 'G' + (i + 1),
+            short: 'GE' + (i + 1),
             status: olt.status === 'up' && i === 0 ? 'Up' : 'Down'
           }));
         },

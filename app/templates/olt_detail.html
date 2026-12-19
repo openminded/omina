@@ -458,16 +458,19 @@
         displayUplinks() {
           const ups = this.snapshot.uplink_ports || [];
           if (ups.length > 0) {
-            return ups.slice(0, 4).map((u, i) => ({
-              name: u.name,
-              short: (u.name || ('G' + (i + 1))).replace(/GigabitEthernet|Ethernet/i, 'G').slice(0, 4),
-              status: u.status
-            }));
+            return ups.slice(0, 4).map((u, i) => {
+              const raw = (u.name || '').trim();
+              const numMatch = raw.match(/(\d+)$/);
+              const short = /^g\d+$/i.test(raw)
+                ? raw.toUpperCase()
+                : (/sfp/i.test(raw) ? ('SFP' + (numMatch ? numMatch[1] : i + 1)) : ('GE' + (i + 1)));
+              return { name: raw || ('GE' + (i + 1)), short, status: u.status };
+            });
           }
           const cnt = (this.olt.detected_pon_count || 4) <= 2 ? 2 : 4;
           return Array.from({ length: cnt }, (_, i) => ({
             name: 'GE ' + (i + 1),
-            short: 'G' + (i + 1),
+            short: 'GE' + (i + 1),
             status: this.snapshot.status === 'up' && i === 0 ? 'Up' : 'Down'
           }));
         },
