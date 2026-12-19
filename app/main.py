@@ -121,7 +121,7 @@ def _detect_model_and_pons(olt: Dict[str, Any], snap: Dict[str, Any]) -> Dict[st
             model = f"HA{tok}" if tok.isdigit() else tok
         else:
             first_tok = sys_descr.split()[0][:24]
-            if first_tok.lower() not in ("unknown", "none"):
+            if first_tok.lower() not in ("unknown", "none", "linux", "epon"):
                 model = first_tok
 
     # Detect PON port count
