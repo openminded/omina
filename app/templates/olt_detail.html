@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="id" x-data="oltDetailApp()" x-init="init()" :class="dark ? 'dark' : ''">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Detail OLT - {{ app_name }}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config = { darkMode: 'class' }</script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+</head>
+<body class="bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 min-h-screen">
+  <header class="sticky top-0 z-30 bg-white/80 dark:bg-slate-900/80 backdrop-blur border-b border-slate-200 dark:border-slate-800">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+      <div class="flex items-center gap-3">
+        <a href="/" class="px-2.5 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-xs font-medium">← Kembali</a>
+        <div>
+          <h1 class="font-bold text-base sm:text-lg" x-text="olt.name || 'Loading...'"></h1>
+          <p class="text-xs text-slate-500 dark:text-slate-400 font-mono" x-text="(olt.host || '') + ':' + (olt.port || '')"></p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2">
+        <button @click="pollNow()" :disabled="polling" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-50">
+          <span x-text="polling ? 'Polling...' : '↻ Poll Sekarang'"></span>
+        </button>
+        <a :href="'/api/export?fmt=csv&olt_id=' + oltId" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">CSV</a>
+        <a :href="'/api/export?fmt=json&olt_id=' + oltId" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-xs font-medium">JSON</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+    <!-- System Info -->
+    <section class="grid grid-cols-1 md:grid-cols-4 gap-4">
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-500">Status OLT</p>
+        <p class="text-lg font-bold mt-1" :class="snapshot.status === 'up' ? 'text-emerald-500' : 'text-red-500'" x-text="(snapshot.status || 'pending').toUpperCase()"></p>
+        <p class="text-xs text-slate-400 mt-1" x-text="snapshot.system?.sys_name || '-'"></p>
+      </div>
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-500">Uptime</p>
+        <p class="text-sm font-mono font-semibold mt-1" x-text="snapshot.system?.uptime || '-'"></p>
+      </div>
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-500">CPU / Memory / Temp</p>
+        <p class="text-sm font-semibold mt-1">
+          <span x-text="(snapshot.health?.cpu_usage ?? '-') + '%'"></span> /
+          <span x-text="(snapshot.health?.memory_usage ?? '-') + '%'"></span> /
+          <span x-text="(snapshot.health?.temperature ?? '-') + '°C'"></span>
+        </p>
+      </div>
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-500">Total ONU</p>
+        <p class="text-lg font-bold mt-1" x-text="(snapshot.onus || []).length"></p>
+      </div>
+    </section>
+
+    <!-- ONU Table -->
+    <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+      <div class="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <h2 class="font-semibold text-base">Daftar ONU</h2>
+        <div class="flex flex-wrap gap-2">
+          <input type="text" x-model="search" placeholder="Cari MAC / Nama..." class="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs" />
+          <select x-model="ponFilter" class="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs">
+            <option value="">Semua PON</option>
+            <template x-for="p in uniquePons()" :key="p">
+              <option :value="p" x-text="p"></option>
+            </template>
+          </select>
+          <select x-model="statusFilter" class="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs">
+            <option value="">Semua Status</option>
+            <option value="Online">Online</option>
+            <option value="Offline">Offline</option>
+            <option value="LOS">LOS</option>
+            <option value="Dying Gasp">Dying Gasp</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-xs text-left">
+          <thead class="bg-slate-50 dark:bg-slate-800/60 uppercase text-slate-500 dark:text-slate-400">
+            <tr>
+              <th class="px-4 py-3">PON / Index</th>
+              <th class="px-4 py-3">MAC Address</th>
+              <th class="px-4 py-3">Pelanggan</th>
+              <th class="px-4 py-3">Status</th>
+              <th class="px-4 py-3">Rx Power</th>
+              <th class="px-4 py-3">Tx Power</th>
+              <th class="px-4 py-3">Temp / Volt</th>
+              <th class="px-4 py-3">Distance</th>
+              <th class="px-4 py-3">Last Down</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
+            <template x-for="onu in filteredOnus()" :key="onu.index">
+              <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                <td class="px-4 py-2.5 font-mono" x-text="onu.pon_port + ' (' + onu.index + ')'"></td>
+                <td class="px-4 py-2.5 font-mono" x-text="onu.mac || '-'"></td>
+                <td class="px-4 py-2.5 font-medium" x-text="onu.name"></td>
+                <td class="px-4 py-2.5">
+                  <span class="px-2 py-0.5 rounded-full font-medium"
+                    :class="onu.status === 'Online' ? 'bg-emerald-500/15 text-emerald-500' : 'bg-red-500/15 text-red-500'"
+                    x-text="onu.status"></span>
+                </td>
+                <td class="px-4 py-2.5 font-mono font-semibold" :class="rxColor(onu.rx_power)"
+                  x-text="onu.rx_power !== null ? onu.rx_power + ' dBm' : '-'"></td>
+                <td class="px-4 py-2.5 font-mono" x-text="onu.tx_power !== null ? onu.tx_power + ' dBm' : '-'"></td>
+                <td class="px-4 py-2.5" x-text="(onu.temperature ?? '-') + '°C / ' + (onu.voltage ?? '-') + 'V'"></td>
+                <td class="px-4 py-2.5" x-text="onu.distance !== null ? onu.distance + ' m' : '-'"></td>
+                <td class="px-4 py-2.5 text-slate-400">
+                  <div x-text="onu.last_down_time || '-'"></div>
+                  <div class="text-[11px]" x-text="onu.last_down_cause || ''"></div>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Status Change History -->
+    <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+      <div class="p-4 border-b border-slate-200 dark:border-slate-800">
+        <h2 class="font-semibold text-base">Riwayat Perubahan Status ONU (Ring Buffer)</h2>
+      </div>
+      <div class="overflow-x-auto max-h-64">
+        <table class="w-full text-xs text-left">
+          <thead class="bg-slate-50 dark:bg-slate-800/60 uppercase text-slate-500">
+            <tr>
+              <th class="px-4 py-2">Waktu</th>
+              <th class="px-4 py-2">ONU</th>
+              <th class="px-4 py-2">MAC</th>
+              <th class="px-4 py-2">Perubahan</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
+            <template x-for="(h, i) in (snapshot.history || []).slice().reverse()" :key="i">
+              <tr>
+                <td class="px-4 py-2 text-slate-400" x-text="new Date(h.timestamp).toLocaleString('id-ID')"></td>
+                <td class="px-4 py-2 font-medium" x-text="h.onu_name"></td>
+                <td class="px-4 py-2 font-mono" x-text="h.mac"></td>
+                <td class="px-4 py-2">
+                  <span x-text="h.from_status"></span> → <span class="font-semibold" x-text="h.to_status"></span>
+                </td>
+              </tr>
+            </template>
+            <tr x-show="!(snapshot.history || []).length">
+              <td colspan="4" class="px-4 py-4 text-center text-slate-400">Belum ada perubahan status tercatat.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    function oltDetailApp() {
+      return {
+        dark: localStorage.getItem('theme') !== 'light',
+        oltId: '{{ olt_id }}',
+        olt: {},
+        snapshot: {},
+        search: '',
+        ponFilter: '',
+        statusFilter: '',
+        polling: false,
+        async init() {
+          await this.load();
+        },
+        async load() {
+          const res = await fetch(`/api/olts/${this.oltId}/detail`);
+          if (res.status === 401) { window.location.href = '/login'; return; }
+          const data = await res.json();
+          this.olt = data.olt || {};
+          this.snapshot = data.snapshot || {};
+        },
+        async pollNow() {
+          this.polling = true;
+          try {
+            await fetch(`/api/olts/${this.oltId}/poll`, { method: 'POST' });
+            await this.load();
+          } finally {
+            this.polling = false;
+          }
+        },
+        uniquePons() {
+          return [...new Set((this.snapshot.onus || []).map(o => o.pon_port))];
+        },
+        filteredOnus() {
+          const q = this.search.toLowerCase();
+          return (this.snapshot.onus || []).filter(o => {
+            if (this.ponFilter && o.pon_port !== this.ponFilter) return false;
+            if (this.statusFilter && o.status !== this.statusFilter) return false;
+            if (q && !(o.mac || '').toLowerCase().includes(q) && !(o.name || '').toLowerCase().includes(q)) return false;
+            return true;
+          });
+        },
+        rxColor(rx) {
+          if (rx === null || rx === undefined) return 'text-slate-400';
+          if (rx < {{ rx_crit }}) return 'text-red-500';
+          if (rx < {{ rx_warn }}) return 'text-amber-500';
+          return 'text-emerald-500';
+        }
+      }
+    }
+  </script>
+</body>
+</html>

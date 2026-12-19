@@ -1,0 +1,17 @@
+services:
+  hioso-monitor:
+    build: .
+    container_name: hioso-olt-monitor
+    restart: unless-stopped
+    env_file:
+      - .env
+    # Host network mode memudahkan akses ke OLT lintas subnet / WireGuard / VPN di Ubuntu.
+    # Aplikasi akan berjalan langsung di port ${APP_PORT:-8000} sesuai .env.
+    network_mode: host
+    # Jika menjalankan di Docker Desktop Windows/macOS, comment `network_mode: host` dan aktifkan `ports:` di bawah:
+    # ports:
+    #   - "${APP_PORT:-8000}:${APP_PORT:-8000}"
+    volumes:
+      - ./data:/app/data
+      - ./mibs:/app/mibs:ro
+      - ./config:/app/config:ro

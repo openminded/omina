@@ -1,0 +1,15 @@
+# Environment & Secrets
+.env
+*.enc.json
+*.lock
+
+# Local Data & Logs
+data/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Large HiOSO EMS binary/logs (keep mibs/.gitkeep)
+mibs/Hioso/
+*.zip

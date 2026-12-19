@@ -1,0 +1,287 @@
+import asyncio
+import logging
+import os
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from app.config import get_settings
+from app.poller.snmp_client import SNMPError, format_mac, snmp_get, snmp_walk
+from app.storage.crypto_storage import get_storage
+from config.hioso_oids import (
+    OLT_HEALTH_OIDS,
+    ONU_STATUS_MAP,
+    ONU_TABLE_OIDS,
+    OPTICAL_SCALE,
+    PON_PORT_OIDS,
+    SYSTEM_OIDS,
+    USE_BULKWALK,
+)
+
+logger = logging.getLogger("hioso.poller")
+
+# Prevent overlapping polls to the same OLT (crucial for embedded HiOSO CPUs)
+_olt_poll_locks: Dict[str, asyncio.Lock] = {}
+
+
+def _get_olt_lock(olt_id: str) -> asyncio.Lock:
+    if olt_id not in _olt_poll_locks:
+        _olt_poll_locks[olt_id] = asyncio.Lock()
+    return _olt_poll_locks[olt_id]
+
+
+def _safe_float(val: Optional[str], divisor: float = 1.0) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if not s or s in ("na", "n/a", "null", "none", "-"):
+        return None
+    try:
+        num = float(s)
+        return round(num / divisor, 2)
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_int(val: Optional[str]) -> Optional[int]:
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if not s or s in ("na", "n/a", "null", "none", "-"):
+        return None
+    try:
+        return int(float(s))
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_pon_from_index(index: str) -> str:
+    """
+    Extract PON port label from SNMP table index.
+    HiOSO HA7304 format: '<slot>.<pon>.<onu>' (e.g. '1.2.15' -> 'PON-2').
+    """
+    parts = index.split(".")
+    if len(parts) >= 2:
+        return f"PON-{parts[-2]}"
+    return "PON-1"
+
+
+def _index_sort_key(index: str) -> Tuple[int, ...]:
+    parts = []
+    for p in index.split("."):
+        try:
+            parts.append(int(p))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
+
+
+async def poll_single_olt(olt: Dict[str, Any]) -> Dict[str, Any]:
+    """Poll a single OLT sequentially per-table and return its snapshot dictionary."""
+    olt_id = olt["id"]
+    lock = _get_olt_lock(olt_id)
+    async with lock:
+        return await _poll_single_olt_locked(olt)
+
+
+async def _poll_single_olt_locked(olt: Dict[str, Any]) -> Dict[str, Any]:
+    settings = get_settings()
+    storage = get_storage()
+    olt_id = olt["id"]
+    snap_path = os.path.join(settings.DATA_DIR, "snapshots", f"{olt_id}.enc.json")
+    prev_snap = storage.read_json(snap_path, default={}) or {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    try:
+        # 1. System Info
+        sys_res = await snmp_get(olt, list(SYSTEM_OIDS.values()))
+        sys_info = {
+            "sys_descr": sys_res.get(SYSTEM_OIDS["sysDescr"], ""),
+            "uptime": sys_res.get(SYSTEM_OIDS["sysUpTime"], ""),
+            "sys_name": sys_res.get(SYSTEM_OIDS["sysName"], olt.get("name", "")),
+        }
+
+        # 2. Optional Health Info (only query non-empty OIDs)
+        health_info: Dict[str, Any] = {}
+        active_health_oids = {k: v for k, v in OLT_HEALTH_OIDS.items() if v}
+        if active_health_oids:
+            try:
+                health_res = await snmp_get(olt, list(active_health_oids.values()))
+                health_info = {
+                    k: _safe_float(health_res.get(oid))
+                    for k, oid in active_health_oids.items()
+                }
+            except SNMPError:
+                pass
+
+        # 3. PON Ports (sequential & best-effort)
+        pon_ports: List[Dict[str, Any]] = []
+        try:
+            descrs = await snmp_walk(olt, PON_PORT_OIDS["port_descr"], use_bulk=USE_BULKWALK)
+            statuses = await snmp_walk(olt, PON_PORT_OIDS["port_oper_status"], use_bulk=USE_BULKWALK)
+            for idx, descr in descrs.items():
+                if "pon" in descr.lower() or "epon" in descr.lower():
+                    st_raw = statuses.get(idx, "")
+                    pon_ports.append({
+                        "index": idx,
+                        "name": descr,
+                        "status": "Up" if st_raw in ("1", "up", "Up") else "Down",
+                    })
+        except SNMPError:
+            pass
+
+        # 4. ONU Table Walks - run SEQUENTIALLY per OLT so embedded HiOSO CPU doesn't choke
+        tables: Dict[str, Dict[str, str]] = {k: {} for k in ONU_TABLE_OIDS}
+        primary_indices: Set[str] = set()
+        for key, base_oid in ONU_TABLE_OIDS.items():
+            if not base_oid:
+                continue
+            try:
+                res = await snmp_walk(olt, base_oid, use_bulk=USE_BULKWALK)
+                tables[key] = res
+                if key in ("onu_mac", "onu_status", "onu_name"):
+                    primary_indices.update(res.keys())
+            except SNMPError as exc:
+                logger.warning("Walk '%s' (%s) failed on OLT %s: %s", key, base_oid, olt.get("name"), exc)
+
+        # Fallback if primary tables missed an index present in distance/optical tables
+        if not primary_indices:
+            for res in tables.values():
+                primary_indices.update(res.keys())
+
+        onus: List[Dict[str, Any]] = []
+        for idx in sorted(primary_indices, key=_index_sort_key):
+            raw_status = str(tables["onu_status"].get(idx, "")).strip().lower()
+            status_label = ONU_STATUS_MAP.get(raw_status, "Unknown" if not raw_status else raw_status.title())
+            rx_power = _safe_float(tables["onu_rx_power"].get(idx), OPTICAL_SCALE["rx_power_divisor"])
+            tx_power = _safe_float(tables["onu_tx_power"].get(idx), OPTICAL_SCALE["tx_power_divisor"])
+            raw_name = tables["onu_name"].get(idx, "").strip()
+
+            onus.append({
+                "index": idx,
+                "pon_port": _parse_pon_from_index(idx),
+                "mac": format_mac(tables["onu_mac"].get(idx, "")),
+                "name": raw_name or f"ONU-{idx}",
+                "status": status_label,
+                "rx_power": rx_power,
+                "tx_power": tx_power,
+                "temperature": _safe_float(tables["onu_temperature"].get(idx), OPTICAL_SCALE["temperature_divisor"]),
+                "voltage": _safe_float(tables["onu_voltage"].get(idx), OPTICAL_SCALE["voltage_divisor"]),
+                "distance": _safe_int(tables["onu_distance"].get(idx)),
+                "last_down_time": tables["onu_last_down_time"].get(idx, ""),
+                "last_down_cause": tables["onu_last_down_cause"].get(idx, ""),
+            })
+
+        # 5. Detect status changes for ring buffer history
+        prev_onus_map = {o["index"]: o["status"] for o in prev_snap.get("onus", [])}
+        history: List[Dict[str, Any]] = prev_snap.get("history", [])
+        for onu in onus:
+            old_st = prev_onus_map.get(onu["index"])
+            if old_st and old_st != onu["status"]:
+                history.append({
+                    "timestamp": now_iso,
+                    "onu_index": onu["index"],
+                    "onu_name": onu["name"],
+                    "mac": onu["mac"],
+                    "from_status": old_st,
+                    "to_status": onu["status"],
+                })
+        history = history[-settings.HISTORY_RING_SIZE:]
+
+        snapshot = {
+            "olt_id": olt_id,
+            "status": "up",
+            "error": None,
+            "last_polled": now_iso,
+            "system": sys_info,
+            "health": health_info,
+            "pon_ports": pon_ports,
+            "onus": onus,
+            "history": history,
+        }
+        storage.write_json(snap_path, snapshot)
+        return snapshot
+
+    except Exception as exc:
+        logger.warning("Polling failed for OLT %s (%s): %s", olt.get("name"), olt.get("host"), exc)
+        snapshot = {
+            "olt_id": olt_id,
+            "status": "down",
+            "error": str(exc),
+            "last_polled": now_iso,
+            "system": prev_snap.get("system", {}),
+            "health": prev_snap.get("health", {}),
+            "pon_ports": prev_snap.get("pon_ports", []),
+            "onus": prev_snap.get("onus", []),
+            "history": prev_snap.get("history", []),
+        }
+        storage.write_json(snap_path, snapshot)
+        return snapshot
+
+
+class PollerWorker:
+    """Background asyncio worker that polls all active OLTs concurrently without overlapping per OLT."""
+
+    def __init__(self) -> None:
+        self._task: Optional[asyncio.Task] = None
+        self._stop_event = asyncio.Event()
+        self._last_poll_ts: Dict[str, float] = {}
+        self._in_progress: Set[str] = set()
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._stop_event.clear()
+            self._task = asyncio.create_task(self._run_loop())
+            logger.info("SNMP PollerWorker started.")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        logger.info("SNMP PollerWorker stopped.")
+
+    async def _run_loop(self) -> None:
+        settings = get_settings()
+        storage = get_storage()
+        sem = asyncio.Semaphore(settings.MAX_CONCURRENT_POLLS)
+
+        async def _bounded_poll(olt: Dict[str, Any]) -> None:
+            olt_id = olt["id"]
+            self._in_progress.add(olt_id)
+            try:
+                async with sem:
+                    await poll_single_olt(olt)
+            finally:
+                self._last_poll_ts[olt_id] = time.monotonic()
+                self._in_progress.discard(olt_id)
+
+        while not self._stop_event.is_set():
+            try:
+                olts_path = os.path.join(settings.DATA_DIR, "olts.enc.json")
+                olts: List[Dict[str, Any]] = storage.read_json(olts_path, default=[]) or []
+                now = time.monotonic()
+
+                for olt in olts:
+                    olt_id = olt["id"]
+                    if not olt.get("active", True) or olt_id in self._in_progress:
+                        continue
+                    interval = int(olt.get("poll_interval", settings.DEFAULT_POLL_INTERVAL))
+                    last_ts = self._last_poll_ts.get(olt_id, 0.0)
+                    if now - last_ts >= interval:
+                        self._last_poll_ts[olt_id] = now
+                        asyncio.create_task(_bounded_poll(olt))
+
+            except Exception as exc:
+                logger.error("Error in PollerWorker loop: %s", exc)
+
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+
+
+poller_worker = PollerWorker()

@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="id" x-data="dashboardApp()" x-init="init()" :class="dark ? 'dark' : ''">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ app_name }}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config = { darkMode: 'class' }</script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+</head>
+<body class="bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 min-h-screen transition-colors">
+  <!-- Topbar -->
+  <header class="sticky top-0 z-30 bg-white/80 dark:bg-slate-900/80 backdrop-blur border-b border-slate-200 dark:border-slate-800">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold">H</div>
+        <div>
+          <h1 class="font-bold text-base sm:text-lg leading-tight">{{ app_name }}</h1>
+          <p class="text-xs text-slate-500 dark:text-slate-400">Encrypted JSON • Multi-Site EPON</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 sm:gap-3">
+        <button @click="toggleTheme()" class="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs">
+          <span x-text="dark ? '☀️ Light' : '🌙 Dark'"></span>
+        </button>
+        <button @click="loadAll()" class="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-xs font-medium">
+          ↻ Refresh
+        </button>
+        <form method="post" action="/logout">
+          <button type="submit" class="px-3 py-1.5 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20 text-xs font-medium">
+            Logout ({{ user }})
+          </button>
+        </form>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+    <!-- Summary Cards -->
+    <section class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-500 dark:text-slate-400">Total OLT</p>
+        <p class="text-2xl font-bold mt-1" x-text="summary.total_olts"></p>
+        <p class="text-xs mt-1">
+          <span class="text-emerald-500 font-medium" x-text="summary.olts_up + ' Up'"></span> •
+          <span class="text-red-500 font-medium" x-text="summary.olts_down + ' Down'"></span>
+        </p>
+      </div>
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-500 dark:text-slate-400">Total ONU</p>
+        <p class="text-2xl font-bold mt-1" x-text="summary.total_onus"></p>
+        <p class="text-xs text-slate-400 mt-1">Terdaftar di semua OLT</p>
+      </div>
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-500 dark:text-slate-400">ONU Online</p>
+        <p class="text-2xl font-bold text-emerald-500 mt-1" x-text="summary.onus_online"></p>
+        <p class="text-xs text-slate-400 mt-1">Status aktif</p>
+      </div>
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+        <p class="text-xs text-slate-500 dark:text-slate-400">ONU Offline / LOS</p>
+        <p class="text-2xl font-bold text-red-500 mt-1" x-text="summary.onus_offline"></p>
+        <p class="text-xs text-slate-400 mt-1">Perlu pengecekan</p>
+      </div>
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 col-span-2 sm:col-span-1">
+        <p class="text-xs text-slate-500 dark:text-slate-400">Redaman Buruk (&lt; {{ rx_warn }} dBm)</p>
+        <p class="text-2xl font-bold text-amber-500 mt-1" x-text="summary.poor_rx_count"></p>
+        <p class="text-xs text-slate-400 mt-1">Kritis &lt; {{ rx_crit }} dBm</p>
+      </div>
+    </section>
+
+    <!-- OLT Management -->
+    <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+      <div class="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="font-semibold text-base">Daftar OLT HiOSO (Multi-Site)</h2>
+          <p class="text-xs text-slate-500 dark:text-slate-400">Kredensial SNMP tersimpan terenkripsi AES-256-GCM</p>
+        </div>
+        <button @click="openModal()" class="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold">
+          + Tambah OLT
+        </button>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-sm text-left">
+          <thead class="bg-slate-50 dark:bg-slate-800/60 text-xs uppercase text-slate-500 dark:text-slate-400">
+            <tr>
+              <th class="px-4 py-3">Lokasi / Nama</th>
+              <th class="px-4 py-3">Host : Port</th>
+              <th class="px-4 py-3">SNMP</th>
+              <th class="px-4 py-3">Status</th>
+              <th class="px-4 py-3">ONU (On / Total)</th>
+              <th class="px-4 py-3">Last Polled</th>
+              <th class="px-4 py-3 text-right">Aksi</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
+            <template x-for="olt in olts" :key="olt.id">
+              <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                <td class="px-4 py-3 font-medium">
+                  <a :href="'/olt/' + olt.id" class="text-indigo-600 dark:text-indigo-400 hover:underline" x-text="olt.name"></a>
+                  <div class="text-xs text-slate-400" x-text="olt.sys_name || '-'"></div>
+                </td>
+                <td class="px-4 py-3 font-mono text-xs" x-text="olt.host + ':' + olt.port"></td>
+                <td class="px-4 py-3 text-xs">
+                  <span class="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800" x-text="'v' + olt.snmp_version"></span>
+                </td>
+                <td class="px-4 py-3">
+                  <span class="px-2 py-0.5 rounded-full text-xs font-medium"
+                    :class="olt.status === 'up' ? 'bg-emerald-500/15 text-emerald-500' : (olt.status === 'down' ? 'bg-red-500/15 text-red-500' : 'bg-slate-500/15 text-slate-400')"
+                    x-text="olt.status.toUpperCase()"></span>
+                  <div x-show="olt.error" class="text-xs text-red-400 mt-0.5 max-w-xs truncate" :title="olt.error" x-text="olt.error"></div>
+                </td>
+                <td class="px-4 py-3 text-xs">
+                  <span class="text-emerald-500 font-semibold" x-text="olt.onu_online"></span> /
+                  <span x-text="olt.onu_total"></span>
+                </td>
+                <td class="px-4 py-3 text-xs text-slate-400" x-text="formatDate(olt.last_polled)"></td>
+                <td class="px-4 py-3 text-right space-x-1 whitespace-nowrap">
+                  <a :href="'/olt/' + olt.id" class="px-2 py-1 rounded bg-indigo-500/10 text-indigo-500 hover:bg-indigo-500/20 text-xs">Detail</a>
+                  <button @click="pollNow(olt.id)" class="px-2 py-1 rounded bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-xs">Poll</button>
+                  <button @click="openModal(olt)" class="px-2 py-1 rounded bg-amber-500/10 text-amber-500 hover:bg-amber-500/20 text-xs">Edit</button>
+                  <button @click="deleteOlt(olt.id, olt.name)" class="px-2 py-1 rounded bg-red-500/10 text-red-500 hover:bg-red-500/20 text-xs">Hapus</button>
+                </td>
+              </tr>
+            </template>
+            <tr x-show="olts.length === 0">
+              <td colspan="7" class="px-4 py-8 text-center text-slate-400 text-sm">Belum ada OLT. Klik "+ Tambah OLT" untuk memulai.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Global ONU Search & Filter -->
+    <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+      <div class="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <h2 class="font-semibold text-base">Pencarian & Filter ONU Global</h2>
+        <div class="flex items-center gap-2">
+          <a href="/api/export?fmt=csv" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Export CSV</a>
+          <a href="/api/export?fmt=json" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-xs font-medium">Export JSON</a>
+        </div>
+      </div>
+
+      <div class="p-4 grid grid-cols-1 sm:grid-cols-4 gap-3 bg-slate-50 dark:bg-slate-900/50 border-b border-slate-200 dark:border-slate-800">
+        <input type="text" x-model="filters.search" placeholder="Cari MAC atau Nama Pelanggan..."
+          class="px-3 py-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs" />
+        <select x-model="filters.olt_id" class="px-3 py-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs">
+          <option value="">Semua OLT / Lokasi</option>
+          <template x-for="o in olts" :key="o.id">
+            <option :value="o.id" x-text="o.name"></option>
+          </template>
+        </select>
+        <select x-model="filters.status" class="px-3 py-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs">
+          <option value="">Semua Status</option>
+          <option value="Online">Online</option>
+          <option value="Offline">Offline</option>
+          <option value="LOS">LOS</option>
+          <option value="Dying Gasp">Dying Gasp</option>
+        </select>
+        <select x-model="filters.rx_filter" class="px-3 py-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs">
+          <option value="">Semua Redaman</option>
+          <option value="poor">Redaman Buruk (&lt; {{ rx_warn }} dBm)</option>
+          <option value="critical">Kritis (&lt; {{ rx_crit }} dBm)</option>
+        </select>
+      </div>
+
+      <div class="overflow-x-auto max-h-96">
+        <table class="w-full text-sm text-left">
+          <thead class="bg-slate-50 dark:bg-slate-800/60 text-xs uppercase text-slate-500 dark:text-slate-400 sticky top-0">
+            <tr>
+              <th class="px-4 py-2.5">OLT</th>
+              <th class="px-4 py-2.5">PON / Index</th>
+              <th class="px-4 py-2.5">MAC Address</th>
+              <th class="px-4 py-2.5">Pelanggan</th>
+              <th class="px-4 py-2.5">Status</th>
+              <th class="px-4 py-2.5">Rx Power</th>
+              <th class="px-4 py-2.5">Distance</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
+            <template x-for="onu in filteredOnus().slice(0, 100)" :key="onu.olt_id + '-' + onu.index">
+              <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40 text-xs">
+                <td class="px-4 py-2.5 font-medium" x-text="onu.olt_name"></td>
+                <td class="px-4 py-2.5 font-mono" x-text="onu.pon_port + ' (' + onu.index + ')'"></td>
+                <td class="px-4 py-2.5 font-mono" x-text="onu.mac || '-'"></td>
+                <td class="px-4 py-2.5" x-text="onu.name"></td>
+                <td class="px-4 py-2.5">
+                  <span class="px-2 py-0.5 rounded-full font-medium"
+                    :class="onu.status === 'Online' ? 'bg-emerald-500/15 text-emerald-500' : 'bg-red-500/15 text-red-500'"
+                    x-text="onu.status"></span>
+                </td>
+                <td class="px-4 py-2.5 font-mono font-semibold" :class="rxColor(onu.rx_power)"
+                  x-text="onu.rx_power !== null ? onu.rx_power + ' dBm' : '-'"></td>
+                <td class="px-4 py-2.5" x-text="onu.distance !== null ? onu.distance + ' m' : '-'"></td>
+              </tr>
+            </template>
+            <tr x-show="filteredOnus().length === 0">
+              <td colspan="7" class="px-4 py-6 text-center text-slate-400 text-xs">Tidak ada data ONU yang cocok.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Add / Edit OLT Modal -->
+  <div x-show="modalOpen" x-cloak class="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+    <div @click.away="modalOpen = false" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-lg p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+      <h3 class="text-lg font-bold" x-text="form.id ? 'Edit OLT' : 'Tambah OLT Baru'"></h3>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <div class="sm:col-span-2">
+          <label class="block mb-1 font-medium">Nama / Lokasi (Site)</label>
+          <input type="text" x-model="form.name" placeholder="Site A - OLT Pusat" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700" />
+        </div>
+        <div>
+          <label class="block mb-1 font-medium">IP / Host</label>
+          <input type="text" x-model="form.host" placeholder="192.168.0.88" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700" />
+        </div>
+        <div>
+          <label class="block mb-1 font-medium">Port SNMP</label>
+          <input type="number" x-model.number="form.port" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700" />
+        </div>
+        <div>
+          <label class="block mb-1 font-medium">SNMP Version</label>
+          <select x-model="form.snmp_version" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700">
+            <option value="2c">SNMPv2c</option>
+            <option value="3">SNMPv3</option>
+          </select>
+        </div>
+        <div>
+          <label class="block mb-1 font-medium">Interval Polling (detik)</label>
+          <input type="number" x-model.number="form.poll_interval" min="10" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700" />
+        </div>
+
+        <template x-if="form.snmp_version === '2c'">
+          <div class="sm:col-span-2">
+            <label class="block mb-1 font-medium">Read Community String</label>
+            <input type="password" x-model="form.community" placeholder="SNMPREAD" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700" />
+          </div>
+        </template>
+
+        <template x-if="form.snmp_version === '3'">
+          <div class="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-slate-200 dark:border-slate-800 pt-3">
+            <div>
+              <label class="block mb-1 font-medium">v3 Username</label>
+              <input type="text" x-model="form.v3_username" placeholder="v3read" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700" />
+            </div>
+            <div>
+              <label class="block mb-1 font-medium">Security Level</label>
+              <select x-model="form.v3_security_level" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700">
+                <option value="authPriv">authPriv</option>
+                <option value="authNoPriv">authNoPriv</option>
+                <option value="noAuthNoPriv">noAuthNoPriv</option>
+              </select>
+            </div>
+            <div>
+              <label class="block mb-1 font-medium">Auth Protocol</label>
+              <select x-model="form.v3_auth_protocol" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700">
+                <option value="MD5">MD5</option>
+                <option value="SHA">SHA</option>
+              </select>
+            </div>
+            <div>
+              <label class="block mb-1 font-medium">Auth Password</label>
+              <input type="password" x-model="form.v3_auth_password" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700" />
+            </div>
+            <div>
+              <label class="block mb-1 font-medium">Priv Protocol</label>
+              <select x-model="form.v3_priv_protocol" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700">
+                <option value="DES">DES</option>
+                <option value="AES">AES</option>
+              </select>
+            </div>
+            <div>
+              <label class="block mb-1 font-medium">Priv Password</label>
+              <input type="password" x-model="form.v3_priv_password" class="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700" />
+            </div>
+          </div>
+        </template>
+
+        <div class="sm:col-span-2 flex items-center gap-2 pt-1">
+          <input type="checkbox" id="oltActive" x-model="form.active" class="rounded" />
+          <label for="oltActive" class="font-medium">Aktifkan Polling Otomatis</label>
+        </div>
+      </div>
+
+      <div x-show="testResult" class="p-2.5 rounded-lg text-xs"
+        :class="testResult?.ok ? 'bg-emerald-500/15 text-emerald-500' : 'bg-red-500/15 text-red-500'"
+        x-text="testResult?.ok ? ('Koneksi OK! sysName: ' + (testResult.sys_name || '-')) : ('Gagal: ' + testResult?.error)">
+      </div>
+
+      <div class="flex items-center justify-between pt-2">
+        <button @click="testConnection()" class="px-3 py-2 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-xs font-medium">
+          ⚡ Tes Koneksi SNMP
+        </button>
+        <div class="space-x-2">
+          <button @click="modalOpen = false" class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs">Batal</button>
+          <button @click="saveOlt()" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold">Simpan</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function dashboardApp() {
+      return {
+        dark: localStorage.getItem('theme') !== 'light',
+        olts: [],
+        summary: { total_olts: 0, olts_up: 0, olts_down: 0, total_onus: 0, onus_online: 0, onus_offline: 0, poor_rx_count: 0, onus: [] },
+        filters: { search: '', olt_id: '', status: '', rx_filter: '' },
+        modalOpen: false,
+        testResult: null,
+        form: {},
+        async init() {
+          await this.loadAll();
+          setInterval(() => this.loadAll(), 30000);
+        },
+        toggleTheme() {
+          this.dark = !this.dark;
+          localStorage.setItem('theme', this.dark ? 'dark' : 'light');
+        },
+        async loadAll() {
+          const [oRes, sRes] = await Promise.all([fetch('/api/olts'), fetch('/api/summary')]);
+          if (oRes.status === 401 || sRes.status === 401) { window.location.href = '/login'; return; }
+          this.olts = (await oRes.json()).olts || [];
+          this.summary = await sRes.json();
+        },
+        openModal(olt = null) {
+          this.testResult = null;
+          this.form = olt ? JSON.parse(JSON.stringify(olt)) : {
+            name: '', host: '', port: 161, snmp_version: '2c', community: 'SNMPREAD',
+            v3_username: '', v3_security_level: 'authPriv', v3_auth_protocol: 'MD5',
+            v3_auth_password: '', v3_priv_protocol: 'DES', v3_priv_password: '',
+            poll_interval: 60, active: true
+          };
+          this.modalOpen = true;
+        },
+        async testConnection() {
+          this.testResult = null;
+          const res = await fetch('/api/olts/test', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.form)
+          });
+          this.testResult = await res.json();
+        },
+        async saveOlt() {
+          const url = this.form.id ? `/api/olts/${this.form.id}` : '/api/olts';
+          const method = this.form.id ? 'PUT' : 'POST';
+          const res = await fetch(url, {
+            method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.form)
+          });
+          if (res.ok) { this.modalOpen = false; await this.loadAll(); }
+        },
+        async deleteOlt(id, name) {
+          if (!confirm(`Hapus OLT "${name}"?`)) return;
+          await fetch(`/api/olts/${id}`, { method: 'DELETE' });
+          await this.loadAll();
+        },
+        async pollNow(id) {
+          await fetch(`/api/olts/${id}/poll`, { method: 'POST' });
+          await this.loadAll();
+        },
+        filteredOnus() {
+          const q = this.filters.search.toLowerCase();
+          return (this.summary.onus || []).filter(o => {
+            if (this.filters.olt_id && o.olt_id !== this.filters.olt_id) return false;
+            if (this.filters.status && o.status !== this.filters.status) return false;
+            if (this.filters.rx_filter === 'poor' && (o.rx_power === null || o.rx_power >= {{ rx_warn }})) return false;
+            if (this.filters.rx_filter === 'critical' && (o.rx_power === null || o.rx_power >= {{ rx_crit }})) return false;
+            if (q && !(o.mac || '').toLowerCase().includes(q) && !(o.name || '').toLowerCase().includes(q)) return false;
+            return true;
+          });
+        },
+        rxColor(rx) {
+          if (rx === null || rx === undefined) return 'text-slate-400';
+          if (rx < {{ rx_crit }}) return 'text-red-500';
+          if (rx < {{ rx_warn }}) return 'text-amber-500';
+          return 'text-emerald-500';
+        },
+        formatDate(iso) {
+          if (!iso) return '-';
+          return new Date(iso).toLocaleString('id-ID');
+        }
+      }
+    }
+  </script>
+</body>
+</html>
