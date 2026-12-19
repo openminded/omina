@@ -47,9 +47,11 @@ templates = Jinja2Templates(directory=os.path.join(os.path.dirname(__file__), "t
 
 class OLTPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
+    region: str = Field(default="Umum", max_length=80)
     vendor: str = Field(default="HiOSO", max_length=50)
     model: str = Field(default="", max_length=60)
     pon_count: int = Field(default=0, ge=0, le=32)  # 0 = auto-detect
+    max_onu_per_pon: int = Field(default=0, ge=0, le=256)  # 0 = auto (2-PON: 80, 4-PON+: 60)
     host: str = Field(..., min_length=1, max_length=255)
     port: int = Field(default=161, ge=1, le=65535)
     snmp_version: str = Field(default="2c")
@@ -60,7 +62,7 @@ class OLTPayload(BaseModel):
     v3_auth_password: str = Field(default="")
     v3_priv_protocol: str = Field(default="DES")
     v3_priv_password: str = Field(default="")
-    poll_interval: int = Field(default=60, ge=10, le=86400)
+    poll_interval: int = Field(default=180, ge=10, le=86400)
     active: bool = Field(default=True)
 
 
@@ -94,9 +96,11 @@ def _save_olts(olts: List[Dict[str, Any]]) -> None:
 
 def _mask_olt(olt: Dict[str, Any]) -> Dict[str, Any]:
     masked = dict(olt)
+    masked["region"] = (masked.get("region") or "").strip() or "Umum"
     masked.setdefault("vendor", "HiOSO")
     masked.setdefault("model", "")
     masked.setdefault("pon_count", 0)
+    masked.setdefault("max_onu_per_pon", 0)
     if masked.get("community"):
         masked["community"] = "••••••"
     if masked.get("v3_auth_password"):
@@ -104,6 +108,13 @@ def _mask_olt(olt: Dict[str, Any]) -> Dict[str, Any]:
     if masked.get("v3_priv_password"):
         masked["v3_priv_password"] = "••••••"
     return masked
+
+
+def _resolve_max_onu_per_pon(pon_count: int, custom_max: int = 0) -> int:
+    """Default optimal capacity per PON to keep latency low: 80/PON for 2-PON, 60/PON for 4-PON+."""
+    if custom_max and custom_max > 0:
+        return custom_max
+    return 80 if pon_count <= 2 else 60
 
 
 def _detect_model_and_pons(olt: Dict[str, Any], snap: Dict[str, Any]) -> Dict[str, Any]:
@@ -167,6 +178,7 @@ def _build_pon_summary(
     onus: List[Dict[str, Any]],
     rx_warn: float,
     rx_crit: float,
+    max_per_pon: int = 60,
 ) -> List[Dict[str, Any]]:
     port_status_map: Dict[int, str] = {}
     port_name_map: Dict[int, str] = {}
@@ -177,27 +189,40 @@ def _build_pon_summary(
         port_name_map[pnum] = p.get("name", f"PON-{pnum}")
 
     summary = []
+    cap = max(max_per_pon, 1)
     for i in range(1, max(pon_count, 1) + 1):
         label = f"PON-{i}"
         p_onus = [o for o in onus if o.get("pon_port") == label]
+        total = len(p_onus)
         online = sum(1 for o in p_onus if o.get("status") == "Online")
-        offline = len(p_onus) - online
+        offline = total - online
         rx_vals = [o["rx_power"] for o in p_onus if o.get("rx_power") is not None]
         poor = sum(1 for v in rx_vals if v < rx_warn)
         crit = sum(1 for v in rx_vals if v < rx_crit)
         avg_rx = round(sum(rx_vals) / len(rx_vals), 2) if rx_vals else None
         inferred_status = port_status_map.get(i, "Up" if online > 0 else ("Down" if pon_ports else "Idle"))
+        load_pct = round((total / cap) * 100, 1)
+        if total >= cap or load_pct >= 95.0:
+            cap_status = "overload"
+        elif load_pct >= 80.0:
+            cap_status = "warning"
+        else:
+            cap_status = "normal"
+
         summary.append({
             "pon_num": i,
             "pon_port": label,
             "hw_name": port_name_map.get(i, label),
             "status": inferred_status,
-            "total": len(p_onus),
+            "total": total,
             "online": online,
             "offline": offline,
             "poor_rx": poor,
             "crit_rx": crit,
             "avg_rx": avg_rx,
+            "max_cap": cap,
+            "load_pct": load_pct,
+            "cap_status": cap_status,
         })
     return summary
 
@@ -297,8 +322,13 @@ async def api_summary(user: str = Depends(require_user)):
     all_onus: List[Dict[str, Any]] = []
     status_breakdown: Dict[str, int] = {"Online": 0, "Offline": 0, "LOS": 0, "Dying Gasp": 0, "Unknown": 0}
     per_olt_stats: List[Dict[str, Any]] = []
+    congested_pon_count = 0
+    overload_pon_count = 0
+    regions_set = set()
 
     for olt in olts:
+        region = (olt.get("region") or "").strip() or "Umum"
+        regions_set.add(region)
         snap = storage.read_json(_snap_file(olt["id"]), default={}) or {}
         st = snap.get("status", "unknown")
         if st == "up":
@@ -309,6 +339,23 @@ async def api_summary(user: str = Depends(require_user)):
         olt_onus = snap.get("onus", []) or []
         olt_online = 0
         olt_poor = 0
+
+        detected = _detect_model_and_pons(olt, snap)
+        max_per_pon = _resolve_max_onu_per_pon(detected["pon_count"], int(olt.get("max_onu_per_pon") or 0))
+        pon_sum = _build_pon_summary(
+            detected["pon_count"],
+            snap.get("pon_ports", []) or [],
+            olt_onus,
+            settings.RX_POWER_WARNING,
+            settings.RX_POWER_CRITICAL,
+            max_per_pon=max_per_pon,
+        )
+        for ps in pon_sum:
+            if ps["cap_status"] == "overload":
+                overload_pon_count += 1
+                congested_pon_count += 1
+            elif ps["cap_status"] == "warning":
+                congested_pon_count += 1
 
         for onu in olt_onus:
             total_onus += 1
@@ -326,6 +373,7 @@ async def api_summary(user: str = Depends(require_user)):
                 "olt_id": olt["id"],
                 "olt_name": olt["name"],
                 "olt_host": olt["host"],
+                "region": region,
             }
             all_onus.append(enriched)
 
@@ -337,6 +385,7 @@ async def api_summary(user: str = Depends(require_user)):
         per_olt_stats.append({
             "olt_id": olt["id"],
             "name": olt["name"],
+            "region": region,
             "status": st,
             "online": olt_online,
             "offline": len(olt_onus) - olt_online,
@@ -355,6 +404,9 @@ async def api_summary(user: str = Depends(require_user)):
         "onus_offline": onus_offline,
         "poor_rx_count": len(poor_rx_onus),
         "poor_rx_onus": poor_rx_onus[:50],
+        "congested_pon_count": congested_pon_count,
+        "overload_pon_count": overload_pon_count,
+        "regions": sorted(regions_set),
         "status_breakdown": status_breakdown,
         "rx_distribution": rx_distribution,
         "per_olt_stats": per_olt_stats,
@@ -380,13 +432,28 @@ async def api_list_olts(user: str = Depends(require_user)):
             if o.get("rx_power") is not None and o["rx_power"] < settings.RX_POWER_WARNING
         )
         detected = _detect_model_and_pons(olt, snap)
+        max_per_pon = _resolve_max_onu_per_pon(detected["pon_count"], int(olt.get("max_onu_per_pon") or 0))
         pon_summary = _build_pon_summary(
-            detected["pon_count"], pon_ports, onus, settings.RX_POWER_WARNING, settings.RX_POWER_CRITICAL
+            detected["pon_count"],
+            pon_ports,
+            onus,
+            settings.RX_POWER_WARNING,
+            settings.RX_POWER_CRITICAL,
+            max_per_pon=max_per_pon,
         )
+        olt_capacity_total = detected["pon_count"] * max_per_pon
+        olt_load_pct = round((len(onus) / max(olt_capacity_total, 1)) * 100, 1)
+        congested_pons = sum(1 for p in pon_summary if p["cap_status"] in ("warning", "overload"))
+        overload_pons = sum(1 for p in pon_summary if p["cap_status"] == "overload")
 
         item = _mask_olt(olt)
         item["detected_model"] = detected["model"]
         item["detected_pon_count"] = detected["pon_count"]
+        item["effective_max_per_pon"] = max_per_pon
+        item["olt_capacity_total"] = olt_capacity_total
+        item["olt_load_pct"] = olt_load_pct
+        item["congested_pon_count"] = congested_pons
+        item["overload_pon_count"] = overload_pons
         item["status"] = snap.get("status", "pending")
         item["error"] = snap.get("error")
         item["last_polled"] = snap.get("last_polled")
@@ -480,14 +547,23 @@ async def api_olt_detail(olt_id: str, user: str = Depends(require_user)):
     onus = snap.get("onus", []) or []
     pon_ports = snap.get("pon_ports", []) or []
     detected = _detect_model_and_pons(target, snap)
+    max_per_pon = _resolve_max_onu_per_pon(detected["pon_count"], int(target.get("max_onu_per_pon") or 0))
     pon_summary = _build_pon_summary(
-        detected["pon_count"], pon_ports, onus, settings.RX_POWER_WARNING, settings.RX_POWER_CRITICAL
+        detected["pon_count"],
+        pon_ports,
+        onus,
+        settings.RX_POWER_WARNING,
+        settings.RX_POWER_CRITICAL,
+        max_per_pon=max_per_pon,
     )
     rx_distribution = _compute_rx_distribution(onus, settings.RX_POWER_WARNING, settings.RX_POWER_CRITICAL)
 
     masked_olt = _mask_olt(target)
     masked_olt["detected_model"] = detected["model"]
     masked_olt["detected_pon_count"] = detected["pon_count"]
+    masked_olt["effective_max_per_pon"] = max_per_pon
+    masked_olt["olt_capacity_total"] = detected["pon_count"] * max_per_pon
+    masked_olt["olt_load_pct"] = round((len(onus) / max(detected["pon_count"] * max_per_pon, 1)) * 100, 1)
 
     return {
         "olt": masked_olt,
@@ -515,6 +591,7 @@ async def api_export(
         snap = storage.read_json(_snap_file(olt["id"]), default={}) or {}
         for onu in snap.get("onus", []):
             rows.append({
+                "region": (olt.get("region") or "").strip() or "Umum",
                 "olt_name": olt["name"],
                 "olt_host": olt["host"],
                 "pon_port": onu.get("pon_port", ""),
@@ -542,7 +619,7 @@ async def api_export(
 
     output = io.StringIO()
     fieldnames = [
-        "olt_name", "olt_host", "pon_port", "index", "mac", "name",
+        "region", "olt_name", "olt_host", "pon_port", "index", "mac", "name",
         "status", "rx_power_dbm", "tx_power_dbm", "temperature_c",
         "voltage_v", "distance_m", "last_down_time", "last_down_cause",
     ]

@@ -45,8 +45,10 @@
           ← Dashboard
         </a>
         <div class="min-w-0">
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
             <h1 class="font-extrabold text-base sm:text-lg text-slate-900 dark:text-white truncate" x-text="olt.name || 'Loading...'"></h1>
+            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+              x-text="'📍 ' + (olt.region || 'Umum')"></span>
             <span class="hidden sm:inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400"
               x-text="(olt.vendor || 'HiOSO') + ' • ' + (olt.detected_model || 'EPON')"></span>
           </div>
@@ -89,13 +91,19 @@
       </div>
 
       <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.05)]">
-        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">ONU Aktif</p>
+        <div class="flex items-center justify-between">
+          <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">ONU & Kapasitas</p>
+          <span class="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold"
+            :class="(olt.olt_load_pct || 0) >= 95 ? 'bg-rose-50 text-rose-600' : ((olt.olt_load_pct || 0) >= 80 ? 'bg-amber-50 text-amber-700' : 'bg-emerald-50 text-emerald-700')"
+            x-text="(olt.olt_load_pct || 0) + '%'"></span>
+        </div>
         <p class="text-xl font-extrabold text-slate-900 dark:text-white mt-2">
           <span class="text-emerald-600 dark:text-emerald-400" x-text="onlineCount()"></span>
           <span class="text-slate-300 dark:text-slate-700 font-normal">/</span>
           <span x-text="(snapshot.onus || []).length"></span>
+          <span class="text-xs font-mono font-normal text-slate-400" x-text="'(maks ' + (olt.olt_capacity_total || '-') + ')'"></span>
         </p>
-        <p class="text-xs text-slate-400 mt-1" x-text="offlineCount() + ' Offline / LOS'"></p>
+        <p class="text-xs text-slate-400 mt-1" x-text="offlineCount() + ' Offline • Batas ' + (olt.effective_max_per_pon || 60) + '/PON'"></p>
       </div>
 
       <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.05)]">
@@ -163,17 +171,24 @@
             <div class="flex flex-wrap items-center gap-2.5">
               <template x-for="p in ponSummary" :key="p.pon_port">
                 <button type="button" @click="ponFilter = (ponFilter === p.pon_port ? '' : p.pon_port)"
-                  class="group flex flex-col items-center rounded-xl px-2.5 py-2 border transition cursor-pointer min-w-[74px]"
+                  :title="p.pon_port + ': ' + p.online + ' online / ' + p.total + ' total (Maks ' + p.max_cap + ' — ' + p.load_pct + '%)'"
+                  class="group flex flex-col items-center rounded-xl px-2.5 py-2 border transition cursor-pointer min-w-[82px]"
                   :class="ponFilter === p.pon_port
                     ? 'bg-blue-600/25 border-blue-400 ring-2 ring-blue-400/50'
-                    : (p.status === 'Up'
-                      ? (p.crit_rx > 0 ? 'bg-slate-900/90 border-amber-500/60 hover:bg-slate-800' : 'bg-slate-900/90 border-emerald-500/45 hover:bg-slate-800')
-                      : 'bg-slate-900/70 border-slate-700 hover:bg-slate-800')">
+                    : (p.cap_status === 'overload'
+                      ? 'bg-slate-900/95 border-rose-500/80 ring-1 ring-rose-500/30 hover:bg-slate-800'
+                      : (p.cap_status === 'warning'
+                        ? 'bg-slate-900/90 border-amber-400/75 hover:bg-slate-800'
+                        : (p.status === 'Up' ? 'bg-slate-900/90 border-emerald-500/45 hover:bg-slate-800' : 'bg-slate-900/70 border-slate-700 hover:bg-slate-800')))">
                   <!-- Port Label + Link LED -->
                   <div class="w-full flex items-center justify-between gap-1 mb-1.5">
                     <span class="text-[9px] font-mono font-bold text-slate-300" x-text="'PON ' + p.pon_num"></span>
                     <span class="w-2 h-2 rounded-full"
-                      :class="p.status === 'Up' ? (p.crit_rx > 0 ? 'bg-amber-400 shadow-[0_0_6px_#fbbf24]' : 'bg-emerald-400 shadow-[0_0_6px_#34d399]') : 'bg-slate-600'"></span>
+                      :class="p.cap_status === 'overload'
+                        ? 'bg-rose-500 shadow-[0_0_6px_#f43f5e] animate-pulse'
+                        : (p.cap_status === 'warning'
+                          ? 'bg-amber-400 shadow-[0_0_6px_#fbbf24]'
+                          : (p.status === 'Up' ? 'bg-emerald-400 shadow-[0_0_6px_#34d399]' : 'bg-slate-600'))"></span>
                   </div>
                   <!-- Realistic SFP Cage Graphic -->
                   <div class="w-11 h-7 rounded bg-slate-950 border border-slate-600 flex items-center justify-center relative shadow-inner">
@@ -185,11 +200,17 @@
                     <!-- SFP Bail Latch -->
                     <div class="absolute -bottom-0.5 w-5 h-1 rounded-full bg-slate-400/70"></div>
                   </div>
-                  <!-- Live Metrics Under Port -->
-                  <div class="mt-1.5 text-center leading-tight">
-                    <div class="text-[10px] font-mono font-bold" :class="p.online > 0 ? 'text-emerald-300' : 'text-slate-500'"
-                      x-text="p.online + '/' + p.total + ' ONU'"></div>
-                    <div class="text-[9px] font-mono text-slate-400" x-text="p.avg_rx !== null ? (p.avg_rx + ' dBm') : 'no DDM'"></div>
+                  <!-- Live Capacity & Optical Metrics Under Port -->
+                  <div class="w-full mt-1.5 text-center leading-tight">
+                    <div class="text-[10px] font-mono font-bold"
+                      :class="p.cap_status === 'overload' ? 'text-rose-400' : (p.cap_status === 'warning' ? 'text-amber-300' : 'text-emerald-300')"
+                      x-text="p.total + '/' + p.max_cap"></div>
+                    <div class="w-full h-1 rounded-full bg-slate-800 my-1 overflow-hidden">
+                      <div class="h-full rounded-full"
+                        :class="p.cap_status === 'overload' ? 'bg-rose-500' : (p.cap_status === 'warning' ? 'bg-amber-400' : 'bg-emerald-400')"
+                        :style="'width:' + Math.min(p.load_pct, 100) + '%'"></div>
+                    </div>
+                    <div class="text-[9px] font-mono text-slate-400" x-text="p.avg_rx !== null ? (p.avg_rx + ' dBm') : (p.load_pct + '%')"></div>
                   </div>
                 </button>
               </template>
@@ -488,13 +509,26 @@
           const pCtx = document.getElementById('ponLoadChart');
           if (pCtx) {
             if (_ponLoadChart) _ponLoadChart.destroy();
+            const maxCap = this.olt.effective_max_per_pon || 60;
             _ponLoadChart = new Chart(pCtx, {
               type: 'bar',
               data: {
                 labels: this.ponSummary.map(p => p.pon_port),
                 datasets: [
-                  { label: 'Online', data: this.ponSummary.map(p => p.online), backgroundColor: '#2563eb', borderRadius: 6, maxBarThickness: 36 },
-                  { label: 'Offline', data: this.ponSummary.map(p => p.offline), backgroundColor: '#f43f5e', borderRadius: 6, maxBarThickness: 36 }
+                  { label: 'Online', data: this.ponSummary.map(p => p.online), backgroundColor: '#2563eb', borderRadius: 6, maxBarThickness: 36, stack: 'onu' },
+                  { label: 'Offline', data: this.ponSummary.map(p => p.offline), backgroundColor: '#f43f5e', borderRadius: 6, maxBarThickness: 36, stack: 'onu' },
+                  {
+                    type: 'line',
+                    label: 'Batas Maks (' + maxCap + '/PON)',
+                    data: this.ponSummary.map(p => p.max_cap || maxCap),
+                    borderColor: '#f59e0b',
+                    borderWidth: 2,
+                    borderDash: [6, 4],
+                    pointRadius: 0,
+                    fill: false,
+                    stack: 'limit',
+                    order: 0
+                  }
                 ]
               },
               options: {
@@ -505,7 +539,7 @@
                 },
                 scales: {
                   x: { stacked: true, ticks: { color: tickColor, font: { size: 11 } }, grid: { display: false } },
-                  y: { stacked: true, ticks: { color: tickColor, font: { size: 11 } }, grid: { color: gridColor }, beginAtZero: true }
+                  y: { stacked: true, ticks: { color: tickColor, font: { size: 11 } }, grid: { color: gridColor }, beginAtZero: true, suggestedMax: maxCap + 10 }
                 }
               }
             });
