@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     RX_POWER_WARNING: float = -25.0
     RX_POWER_CRITICAL: float = -27.0
 
+    CUSTOMER_API_URL: str = ""
+    CUSTOMER_API_TOKEN: str = ""
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

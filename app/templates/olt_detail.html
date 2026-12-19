@@ -303,7 +303,11 @@
           </h2>
           <p class="text-xs text-slate-400">Indikator warna: Hijau Normal • Kuning Warning (&lt; {{ rx_warn }} dBm) • Merah Kritis (&lt; {{ rx_crit }} dBm)</p>
         </div>
-        <div class="flex flex-wrap gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <button @click="syncCustomers()" :disabled="syncingCustomers" title="Cocokkan nama pelanggan dari API Customer secara manual"
+            class="px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 border border-indigo-200/70 dark:border-indigo-500/25 text-xs font-semibold disabled:opacity-50 transition">
+            <span x-text="syncingCustomers ? 'Syncing...' : '👥 Sync Customer'"></span>
+          </button>
           <input type="text" x-model="search" placeholder="Cari MAC / Pelanggan..."
             class="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs focus:border-blue-500 focus:outline-none" />
           <select x-model="ponFilter" class="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs focus:border-blue-500 focus:outline-none">
@@ -339,7 +343,7 @@
               <th class="px-4 py-3">Tx Power</th>
               <th class="px-4 py-3">Temp / Volt</th>
               <th class="px-4 py-3">Distance</th>
-              <th class="px-4 py-3">Last Down</th>
+              <th class="px-4 py-3">Last Disconnect</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
@@ -347,7 +351,17 @@
               <tr class="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition">
                 <td class="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400" x-text="onu.pon_port + ' (' + onu.index + ')'"></td>
                 <td class="px-4 py-2.5 font-mono text-slate-700 dark:text-slate-300" x-text="onu.mac || '-'"></td>
-                <td class="px-4 py-2.5 font-semibold text-slate-800 dark:text-slate-200" x-text="onu.name"></td>
+                <td class="px-4 py-2.5">
+                  <div class="flex items-center gap-1.5">
+                    <span class="font-semibold text-slate-800 dark:text-slate-200" x-text="onu.name"></span>
+                    <span x-show="onu.customer_matched" title="Nama pelanggan dari API Customer (tahan reset OLT)"
+                      class="px-1.5 py-0.2 rounded text-[9px] font-bold bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400">API</span>
+                  </div>
+                  <div x-show="onu.customer_pppoe || onu.customer_package || onu.customer_address"
+                    class="text-[10px] text-slate-400 truncate max-w-[200px]"
+                    :title="[onu.customer_pppoe, onu.customer_package, onu.customer_address, onu.customer_phone].filter(Boolean).join(' • ')"
+                    x-text="[onu.customer_pppoe, onu.customer_package].filter(Boolean).join(' • ') || onu.customer_address"></div>
+                </td>
                 <td class="px-4 py-2.5">
                   <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold"
                     :class="onu.status === 'Online' ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-400'"
@@ -360,9 +374,9 @@
                 <td class="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400" x-text="onu.tx_power !== null ? onu.tx_power + ' dBm' : '-'"></td>
                 <td class="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400" x-text="(onu.temperature ?? '-') + '°C / ' + (onu.voltage ?? '-') + 'V'"></td>
                 <td class="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-300" x-text="onu.distance !== null ? onu.distance + ' m' : '-'"></td>
-                <td class="px-4 py-2.5 text-slate-400">
-                  <div x-text="onu.last_down_time || '-'"></div>
-                  <div class="text-[11px]" x-text="onu.last_down_cause || ''"></div>
+                <td class="px-4 py-2.5 whitespace-nowrap">
+                  <div class="font-mono text-[11px] text-slate-600 dark:text-slate-300" x-text="formatDisconnect(onu.last_down_time)"></div>
+                  <div x-show="onu.last_down_cause" class="text-[10px] text-slate-400" x-text="onu.last_down_cause"></div>
                 </td>
               </tr>
             </template>
@@ -430,6 +444,7 @@
         statusFilter: '',
         rxFilter: '',
         polling: false,
+        syncingCustomers: false,
 
         async init() {
           const params = new URLSearchParams(window.location.search);
@@ -583,9 +598,37 @@
             if (this.statusFilter && o.status !== this.statusFilter) return false;
             if (this.rxFilter === 'poor' && (o.rx_power === null || o.rx_power >= {{ rx_warn }})) return false;
             if (this.rxFilter === 'critical' && (o.rx_power === null || o.rx_power >= {{ rx_crit }})) return false;
-            if (q && !(o.mac || '').toLowerCase().includes(q) && !(o.name || '').toLowerCase().includes(q)) return false;
+            if (q && !(o.mac || '').toLowerCase().includes(q)
+              && !(o.name || '').toLowerCase().includes(q)
+              && !(o.customer_pppoe || '').toLowerCase().includes(q)
+              && !(o.customer_address || '').toLowerCase().includes(q)) return false;
             return true;
           });
+        },
+
+        async syncCustomers() {
+          if (this.syncingCustomers) return;
+          this.syncingCustomers = true;
+          try {
+            const res = await fetch('/api/customers/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+              alert(data.error || 'Atur URL API Customer terlebih dahulu di Pengaturan Dashboard.');
+              return;
+            }
+            await this.load();
+          } finally {
+            this.syncingCustomers = false;
+          }
+        },
+
+        formatDisconnect(val) {
+          if (!val) return '-';
+          const d = new Date(val);
+          if (!isNaN(d.getTime())) {
+            return d.toLocaleString('id-ID', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' });
+          }
+          return val;
         },
 
         rxBadge(rx) {

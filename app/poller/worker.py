@@ -279,6 +279,22 @@ async def _poll_single_olt_locked(olt: Dict[str, Any], full_ddm: bool = False) -
             if volt_val is None and "onu_voltage" not in walk_succeeded:
                 volt_val = prev_o.get("voltage")
 
+            prev_status = prev_o.get("status")
+            mib_down_time = tables["onu_last_down_time"].get(idx, "")
+            mib_down_cause = tables["onu_last_down_cause"].get(idx, "")
+
+            last_down_time = mib_down_time or prev_o.get("last_down_time", "")
+            last_down_cause = mib_down_cause or prev_o.get("last_down_cause", "")
+
+            # Track disconnect timestamp directly in Omina (HiOSO MIB doesn't expose last_down_time)
+            if status_label != "Online" and status_label != "Unknown":
+                if prev_status == "Online":
+                    last_down_time = now_iso
+                    last_down_cause = f"Disconnect ({status_label})"
+                elif not last_down_time:
+                    last_down_time = now_iso
+                    last_down_cause = f"Terdeteksi {status_label}"
+
             onus.append({
                 "index": idx,
                 "pon_port": _parse_pon_from_index(idx),
@@ -290,8 +306,8 @@ async def _poll_single_olt_locked(olt: Dict[str, Any], full_ddm: bool = False) -
                 "temperature": temp_val,
                 "voltage": volt_val,
                 "distance": dist_val,
-                "last_down_time": tables["onu_last_down_time"].get(idx, "") or prev_o.get("last_down_time", ""),
-                "last_down_cause": tables["onu_last_down_cause"].get(idx, "") or prev_o.get("last_down_cause", ""),
+                "last_down_time": last_down_time,
+                "last_down_cause": last_down_cause,
             })
 
         # 5. Detect status changes for ring buffer history

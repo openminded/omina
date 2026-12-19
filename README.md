@@ -65,7 +65,12 @@ Seluruh konfigurasi OLT, kredensial SNMP, snapshot data ONU, dan riwayat status 
   - Tabel OAM DDM (`Rx Power` dibaca tiap siklus; `Tx Power`, `Voltage`, `Temperature` dibaca tiap 5 siklus atau saat klik **Poll**) sehingga memangkas beban OAM ke CPU OLT hingga 75%.
   - **Cache Preservation**: Nilai terakhir (seperti MAC Address / Nama) tetap dipertahankan bila salah satu walk sempat timeout sesaat.
 
-### 6. Keamanan, Enkripsi & Export Data
+### 6. Integrasi API Pelanggan (Manual Sync) & Pelacakan Last Disconnect
+- **Solusi Reset Nama ONU HiOSO**: Saat OLT HiOSO mati/reboot, nama ONU di perangkat sering kembali ke default (`ONU-1.1.1`). Omina dapat mencocokkan MAC Address ONU (`AA:BB:CC:DD:EE:FF`) dengan API Billing/Customer Anda (misal `http://127.0.0.1:3001/api/integrations/omina/customers?onlyWithCallerId=true`) melalui **tombol manual `👥 Sync Customer`** (tidak membebani API saat polling otomatis).
+- Data nama pelanggan, PPPoE, paket, alamat, dan *last disconnect* disimpan terenkripsi di `data/customers.enc.json` (fetch dilakukan dari backend Python sehingga aman dari isu CORS & *mixed-content*).
+- **Pelacakan Last Time Disconnect**: Omina secara otomatis merekam waktu *disconnect* ketika ONU berpindah status dari `Online → Offline/LOS` dan menampilkannya bersama data *last disconnect* dari API Customer.
+
+### 7. Keamanan, Enkripsi & Export Data
 - **Tanpa Database**: Seluruh file konfigurasi (`data/olts.enc.json`) dan snapshot (`data/snapshots/<id>.enc.json`) dienkripsi **AES-256-GCM** menggunakan master key dari `.env`.
 - **Atomic Write & File Locking**: Penulisan melewati file sementara `.tmp` + `fsync` + `os.replace()` + `fcntl.flock` agar data tidak korup saat server mati mendadak.
 - **Autentikasi Admin**: Halaman login terproteksi signed session cookie (`itsdangerous`).

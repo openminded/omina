@@ -22,7 +22,13 @@ from app.auth import (
     verify_credentials,
 )
 from app.config import get_settings
-from app.poller.snmp_client import SNMPError, snmp_get
+from app.integrations.customer_sync import (
+    CustomerSyncError,
+    enrich_onu_with_customer,
+    load_customer_cache,
+    sync_customers_from_api,
+)
+from app.poller.snmp_client import SNMPError, format_mac, snmp_get
 from app.poller.worker import clean_snmp_str, format_uptime, poll_single_olt, poller_worker
 from app.storage.crypto_storage import get_storage
 from config.hioso_oids import SYSTEM_OIDS
@@ -74,6 +80,13 @@ class AppSettingsPayload(BaseModel):
     default_max_4pon: int = Field(default=60, ge=1, le=256)
     rx_warn: float = Field(default=-25.0, ge=-45.0, le=0.0)
     rx_crit: float = Field(default=-27.0, ge=-45.0, le=0.0)
+    customer_api_url: str = Field(default="", max_length=500)
+    customer_api_token: str = Field(default="", max_length=500)
+
+
+class CustomerSyncPayload(BaseModel):
+    customer_api_url: Optional[str] = None
+    customer_api_token: Optional[str] = None
 
 
 def _app_settings_file() -> str:
@@ -89,9 +102,18 @@ def _load_app_settings() -> Dict[str, Any]:
         "default_max_4pon": 60,
         "rx_warn": env_cfg.RX_POWER_WARNING,
         "rx_crit": env_cfg.RX_POWER_CRITICAL,
+        "customer_api_url": env_cfg.CUSTOMER_API_URL,
+        "customer_api_token": env_cfg.CUSTOMER_API_TOKEN,
     }
     saved = get_storage().read_json(_app_settings_file(), default={}) or {}
     return {**defaults, **saved}
+
+
+def _mask_app_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    masked = dict(cfg)
+    if masked.get("customer_api_token"):
+        masked["customer_api_token"] = "••••••"
+    return masked
 
 
 def _save_app_settings(data: Dict[str, Any]) -> None:
@@ -347,14 +369,61 @@ async def olt_detail_page(request: Request, olt_id: str):
 # ---------------------------------------------------------------------------
 @app.get("/api/settings")
 async def api_get_settings(user: str = Depends(require_user)):
-    return {"settings": _load_app_settings()}
+    return {"settings": _mask_app_settings(_load_app_settings())}
 
 
 @app.put("/api/settings")
 async def api_update_settings(payload: AppSettingsPayload, user: str = Depends(require_user)):
+    existing = _load_app_settings()
     data = payload.model_dump()
+    if data.get("customer_api_token") == "••••••":
+        data["customer_api_token"] = existing.get("customer_api_token", "")
     _save_app_settings(data)
-    return {"settings": data}
+    return {"settings": _mask_app_settings(data)}
+
+
+@app.post("/api/customers/sync")
+async def api_sync_customers(
+    payload: Optional[CustomerSyncPayload] = None,
+    user: str = Depends(require_user),
+):
+    cfg = _load_app_settings()
+    url = (payload.customer_api_url if payload and payload.customer_api_url is not None else cfg.get("customer_api_url", "")).strip()
+    token = payload.customer_api_token if (payload and payload.customer_api_token is not None) else cfg.get("customer_api_token", "")
+    if token == "••••••":
+        token = cfg.get("customer_api_token", "")
+
+    # Persist URL if provided from quick modal sync
+    if url and url != cfg.get("customer_api_url"):
+        cfg["customer_api_url"] = url
+        cfg["customer_api_token"] = token
+        _save_app_settings(cfg)
+
+    try:
+        cache = await sync_customers_from_api(url, token)
+    except CustomerSyncError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+    by_mac = cache.get("by_mac", {})
+    storage = get_storage()
+    olts = _load_olts()
+    total_onus = 0
+    matched_onus = 0
+    for olt in olts:
+        snap = storage.read_json(_snap_file(olt["id"]), default={}) or {}
+        for onu in snap.get("onus", []) or []:
+            total_onus += 1
+            mac = format_mac(onu.get("mac", ""))
+            if mac and mac in by_mac:
+                matched_onus += 1
+
+    return {
+        "ok": True,
+        "total_customers": cache.get("total", 0),
+        "matched_onus": matched_onus,
+        "total_onus": total_onus,
+        "last_synced": cache.get("last_synced"),
+    }
 
 
 @app.get("/api/summary")
@@ -364,6 +433,8 @@ async def api_summary(user: str = Depends(require_user)):
     rx_crit = float(app_cfg["rx_crit"])
     storage = get_storage()
     olts = _load_olts()
+    cust_cache = load_customer_cache()
+    by_mac = cust_cache.get("by_mac", {})
 
     total_olts = len(olts)
     olts_up = 0
@@ -422,13 +493,16 @@ async def api_summary(user: str = Depends(require_user)):
 
             status_breakdown[onu_st] = status_breakdown.get(onu_st, 0) + 1
 
-            enriched = {
-                **onu,
-                "olt_id": olt["id"],
-                "olt_name": olt["name"],
-                "olt_host": olt["host"],
-                "region": region,
-            }
+            enriched = enrich_onu_with_customer(
+                {
+                    **onu,
+                    "olt_id": olt["id"],
+                    "olt_name": olt["name"],
+                    "olt_host": olt["host"],
+                    "region": region,
+                },
+                by_mac,
+            )
             all_onus.append(enriched)
 
             rx = onu.get("rx_power")
@@ -461,7 +535,12 @@ async def api_summary(user: str = Depends(require_user)):
         "congested_pon_count": congested_pon_count,
         "overload_pon_count": overload_pon_count,
         "regions": sorted(regions_set),
-        "app_settings": app_cfg,
+        "app_settings": _mask_app_settings(app_cfg),
+        "customer_sync": {
+            "total": cust_cache.get("total", 0),
+            "last_synced": cust_cache.get("last_synced"),
+            "matched_onus": sum(1 for o in all_onus if o.get("customer_matched")),
+        },
         "status_breakdown": status_breakdown,
         "rx_distribution": rx_distribution,
         "per_olt_stats": per_olt_stats,
@@ -476,6 +555,8 @@ async def api_list_olts(user: str = Depends(require_user)):
     rx_crit = float(app_cfg["rx_crit"])
     storage = get_storage()
     olts = _load_olts()
+    cust_cache = load_customer_cache()
+    by_mac = cust_cache.get("by_mac", {})
     result = []
     for olt in olts:
         snap = storage.read_json(_snap_file(olt["id"]), default={}) or {}
@@ -615,7 +696,10 @@ async def api_olt_detail(olt_id: str, user: str = Depends(require_user)):
     sys_info["uptime"] = format_uptime(sys_info.get("uptime_raw") or sys_info.get("uptime"))
     snap["system"] = sys_info
 
-    onus = snap.get("onus", []) or []
+    cust_cache = load_customer_cache()
+    by_mac = cust_cache.get("by_mac", {})
+    onus = [enrich_onu_with_customer(o, by_mac) for o in (snap.get("onus", []) or [])]
+    snap["onus"] = onus
     pon_ports = snap.get("pon_ports", []) or []
     detected = _detect_model_and_pons(target, snap)
     max_per_pon = _resolve_max_onu_per_pon(detected["pon_count"], int(target.get("max_onu_per_pon") or 0), app_cfg)
@@ -643,6 +727,11 @@ async def api_olt_detail(olt_id: str, user: str = Depends(require_user)):
         "snapshot": snap,
         "pon_summary": pon_summary,
         "rx_distribution": rx_distribution,
+        "customer_sync": {
+            "total": cust_cache.get("total", 0),
+            "last_synced": cust_cache.get("last_synced"),
+            "matched_onus": sum(1 for o in onus if o.get("customer_matched")),
+        },
     }
 
 
@@ -654,6 +743,8 @@ async def api_export(
 ):
     storage = get_storage()
     olts = _load_olts()
+    cust_cache = load_customer_cache()
+    by_mac = cust_cache.get("by_mac", {})
     if olt_id:
         olts = [o for o in olts if o["id"] == olt_id]
         if not olts:
@@ -662,7 +753,8 @@ async def api_export(
     rows: List[Dict[str, Any]] = []
     for olt in olts:
         snap = storage.read_json(_snap_file(olt["id"]), default={}) or {}
-        for onu in snap.get("onus", []):
+        for raw_onu in snap.get("onus", []):
+            onu = enrich_onu_with_customer(raw_onu, by_mac)
             rows.append({
                 "region": (olt.get("region") or "").strip() or "Umum",
                 "olt_name": olt["name"],
@@ -671,6 +763,9 @@ async def api_export(
                 "index": onu.get("index", ""),
                 "mac": onu.get("mac", ""),
                 "name": onu.get("name", ""),
+                "pppoe_user": onu.get("customer_pppoe", ""),
+                "customer_phone": onu.get("customer_phone", ""),
+                "customer_address": onu.get("customer_address", ""),
                 "status": onu.get("status", ""),
                 "rx_power_dbm": onu.get("rx_power", ""),
                 "tx_power_dbm": onu.get("tx_power", ""),
@@ -693,6 +788,7 @@ async def api_export(
     output = io.StringIO()
     fieldnames = [
         "region", "olt_name", "olt_host", "pon_port", "index", "mac", "name",
+        "pppoe_user", "customer_phone", "customer_address",
         "status", "rx_power_dbm", "tx_power_dbm", "temperature_c",
         "voltage_v", "distance_m", "last_down_time", "last_down_cause",
     ]
