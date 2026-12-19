@@ -247,6 +247,7 @@ def enrich_onu_with_customer(onu: Dict[str, Any], by_mac: Dict[str, Dict[str, An
 
     if cust:
         enriched["customer_matched"] = True
+        enriched["customer_name"] = cust.get("name", "")
         enriched["name"] = cust.get("name") or olt_raw_name
         enriched["customer_pppoe"] = cust.get("pppoe_user", "")
         enriched["customer_phone"] = cust.get("phone", "")
@@ -261,6 +262,7 @@ def enrich_onu_with_customer(onu: Dict[str, Any], by_mac: Dict[str, Dict[str, An
                 enriched["last_down_cause"] = "API Customer"
     else:
         enriched["customer_matched"] = False
+        enriched["customer_name"] = ""
         enriched["customer_pppoe"] = ""
         enriched["customer_phone"] = ""
         enriched["customer_address"] = ""

@@ -762,7 +762,8 @@ async def api_export(
                 "pon_port": onu.get("pon_port", ""),
                 "index": onu.get("index", ""),
                 "mac": onu.get("mac", ""),
-                "name": onu.get("name", ""),
+                "olt_onu_name": onu.get("olt_name_raw", ""),
+                "pelanggan_terdaftar": onu.get("customer_name", ""),
                 "pppoe_user": onu.get("customer_pppoe", ""),
                 "customer_phone": onu.get("customer_phone", ""),
                 "customer_address": onu.get("customer_address", ""),
@@ -787,7 +788,8 @@ async def api_export(
 
     output = io.StringIO()
     fieldnames = [
-        "region", "olt_name", "olt_host", "pon_port", "index", "mac", "name",
+        "region", "olt_name", "olt_host", "pon_port", "index", "mac",
+        "olt_onu_name", "pelanggan_terdaftar",
         "pppoe_user", "customer_phone", "customer_address",
         "status", "rx_power_dbm", "tx_power_dbm", "temperature_c",
         "voltage_v", "distance_m", "last_down_time", "last_down_cause",

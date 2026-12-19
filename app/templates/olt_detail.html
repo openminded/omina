@@ -337,7 +337,8 @@
             <tr>
               <th class="px-4 py-3">PON / Index</th>
               <th class="px-4 py-3">MAC Address</th>
-              <th class="px-4 py-3">Pelanggan</th>
+              <th class="px-4 py-3">Nama OLT</th>
+              <th class="px-4 py-3">Pelanggan Terdaftar</th>
               <th class="px-4 py-3">Status</th>
               <th class="px-4 py-3">Rx Power</th>
               <th class="px-4 py-3">Tx Power</th>
@@ -351,16 +352,22 @@
               <tr class="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition">
                 <td class="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400" x-text="onu.pon_port + ' (' + onu.index + ')'"></td>
                 <td class="px-4 py-2.5 font-mono text-slate-700 dark:text-slate-300" x-text="onu.mac || '-'"></td>
+                <td class="px-4 py-2.5 text-slate-600 dark:text-slate-300" x-text="onu.olt_name_raw || '-'"></td>
                 <td class="px-4 py-2.5">
-                  <div class="flex items-center gap-1.5">
-                    <span class="font-semibold text-slate-800 dark:text-slate-200" x-text="onu.name"></span>
-                    <span x-show="onu.customer_matched" title="Nama pelanggan dari API Customer (tahan reset OLT)"
-                      class="px-1.5 py-0.2 rounded text-[9px] font-bold bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400">API</span>
-                  </div>
-                  <div x-show="onu.customer_pppoe || onu.customer_package || onu.customer_address"
-                    class="text-[10px] text-slate-400 truncate max-w-[200px]"
-                    :title="[onu.customer_pppoe, onu.customer_package, onu.customer_address, onu.customer_phone].filter(Boolean).join(' • ')"
-                    x-text="[onu.customer_pppoe, onu.customer_package].filter(Boolean).join(' • ') || onu.customer_address"></div>
+                  <template x-if="onu.customer_matched">
+                    <div>
+                      <div class="flex items-center gap-1.5">
+                        <span class="font-bold text-slate-900 dark:text-white" x-text="onu.customer_name || onu.name"></span>
+                        <span title="Nama pelanggan dari API Customer (tahan reset OLT)"
+                          class="px-1.5 py-0.2 rounded text-[9px] font-bold bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400">API</span>
+                      </div>
+                      <div x-show="onu.customer_pppoe || onu.customer_package || onu.customer_address"
+                        class="text-[10px] text-slate-400 truncate max-w-[200px]"
+                        :title="[onu.customer_pppoe, onu.customer_package, onu.customer_address, onu.customer_phone].filter(Boolean).join(' • ')"
+                        x-text="[onu.customer_pppoe, onu.customer_package].filter(Boolean).join(' • ') || onu.customer_address"></div>
+                    </div>
+                  </template>
+                  <span x-show="!onu.customer_matched" class="text-[11px] text-slate-400 italic">—</span>
                 </td>
                 <td class="px-4 py-2.5">
                   <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold"
@@ -381,7 +388,7 @@
               </tr>
             </template>
             <tr x-show="filteredOnus().length === 0">
-              <td colspan="9" class="px-4 py-8 text-center text-slate-400">Tidak ada ONU yang cocok.</td>
+              <td colspan="10" class="px-4 py-8 text-center text-slate-400">Tidak ada ONU yang cocok.</td>
             </tr>
           </tbody>
         </table>
@@ -599,6 +606,8 @@
             if (this.rxFilter === 'poor' && (o.rx_power === null || o.rx_power >= {{ rx_warn }})) return false;
             if (this.rxFilter === 'critical' && (o.rx_power === null || o.rx_power >= {{ rx_crit }})) return false;
             if (q && !(o.mac || '').toLowerCase().includes(q)
+              && !(o.olt_name_raw || '').toLowerCase().includes(q)
+              && !(o.customer_name || '').toLowerCase().includes(q)
               && !(o.name || '').toLowerCase().includes(q)
               && !(o.customer_pppoe || '').toLowerCase().includes(q)
               && !(o.customer_address || '').toLowerCase().includes(q)) return false;
